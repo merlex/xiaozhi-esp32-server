@@ -1,0 +1,209 @@
+# xiaozhi-go
+
+[English](README.md) | **Русский**
+
+Лёгкий Go-бэкенд для ESP32-устройств **xiaozhi-esp32**: OTA, WebSocket, встроенный MQTT+UDP-шлюз, голосовой конвейер VAD → ASR → LLM → TTS → Opus/PCM, встроенная админка и конфигурация в YAML.
+
+Проект — чистая перепись (clean-room, без CGO) серверной части [xinnan-tech/xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server) с целью снизить потребление памяти и упростить запуск на Raspberry Pi / мини-ПК (1–5 устройств). Протокол совместим с прошивкой xiaozhi-esp32 (OTA + WebSocket `/xiaozhi/v1/` + MQTT+UDP по протоколу `xiaozhi-mqtt-gateway`).
+
+## Возможности (MVP)
+
+- **Транспорты:** WebSocket `/xiaozhi/v1/` (форматы `opus` и `pcm`) и встроенный MQTT+UDP-шлюз в том же процессе (AES-128-CTR, `nonce`/`connectionId`, sequence-фильтр, UDP probe v2).
+- **OTA:** `POST /xiaozhi/ota/` — выдаёт `websocket{url,token}` или `mqtt{...}` параметры. Авторизация WebSocket — upstream HMAC-токен (`<base64url(HMAC-SHA256)>.<ts>`), при непустом `mqttudp.signature_key` MQTT-пароль — `Base64(HMAC-SHA256(key, client_id|username))`. Независимые переключатели WS/MQTT auth.
+- **Голосовой конвейер:** энергетический VAD (pure Go), сегментация речи, ASR, стриминговый LLM (OpenAI-compatible SSE), TTS по предложениям, Opus SILK wideband 16 кГц/60 мс (`pion/opus`, pure Go) или сырой PCM. Без CGO, ffmpeg и Python.
+- **Прерывание:** явный `abort` от устройства и **ASR-barge-in** (новая распознанная реплика во время ответа отменяет текущий ответ и запускает новый; отключается `chat.barge_in: none`, не работает в `manual`). Повторяет upstream-эвристику позднего `abort`.
+- **Провайдеры:** LLM — любой OpenAI-совместимый (`/chat/completions`, streaming: DeepSeek, Ollama, OpenRouter, OpenAI и т.д.); ASR — OpenAI-compatible HTTP (`/audio/transcriptions`) и FunASR Server по WebSocket-протоколу upstream; TTS — EdgeTTS (бесплатно, онлайн), OpenAI-compatible (`/audio/speech`, `response_format: pcm`).
+- **Память диалога:** JSONL на устройство (`data/devices/<device>/history.jsonl`), окно по числу сообщений/символов, реестр устройств.
+- **Встроенная админка:** `/admin/` (HTML + JSON API под Bearer-токеном) — статус/RSS/goroutines/метрики этапов, сессии, устройства, конфиг с маскированием секретов, тест провайдеров, hot-reload части настроек.
+- **Наблюдаемость:** структурные логи `slog`, тайминги этапов, счётчики ошибок/дропов.
+
+Вне MVP (этап 2, см. план): локальные модели ASR/TTS, серверный AEC и мгновенный VAD-abort, MCP/IoT-инструменты, vision, RAG, voiceprint, клонирование голоса, звонки между устройствами, CELT 48 кГц/20 мс, Java/Vue-менеджер.
+
+## Быстрый старт
+
+Требуется Go 1.26+ (или готовый бинарь/контейнер). Go-модуль: `github.com/merlex/xiaozhi-esp32-server`.
+
+```bash
+cp configs/config.example.yaml configs/config.yaml
+# впишите ключи/URL провайдеров (или используйте env XIAOZHI_*_API_KEY)
+go run ./cmd/xiaozhi-go -config configs/config.yaml
+```
+
+Или через `Makefile` (полный список команд — `make help`):
+
+```bash
+make run          # создаст configs/config.yaml из примера при отсутствии и запустит сервер
+make build        # сборка бинаря в dist/xiaozhi-go (CGO_ENABLED=0)
+make check        # fmt-check, vet, lint, test (-race), build
+```
+
+Сервер поднимет:
+- HTTP `0.0.0.0:8003` — OTA `/xiaozhi/ota/`, `/healthz`, админка `/admin/`;
+- WebSocket `0.0.0.0:8000` — `/xiaozhi/v1/`;
+- MQTT `0.0.0.0:1883` и UDP `0.0.0.0:8884` — если `mqttudp.enabled: true`.
+
+В прошивке устройства укажите OTA-адрес `http://<ip-сервера>:8003/xiaozhi/ota/` — устройство само получит `websocket.url` или `mqtt`-параметры.
+
+Проверка без железа — симулятор устройства (генерирует тон или читает WAV):
+
+```bash
+go run ./examples/simdevice -ota http://127.0.0.1:8003/xiaozhi/ota/ -device-id aa:bb:cc:dd:ee:ff -transport auto
+go run ./examples/simdevice -ota http://127.0.0.1:8003/xiaozhi/ota/ -text "привет" -transport ws
+```
+
+### Пример конфигурации (только API, без локальных моделей)
+
+```yaml
+llm:
+  provider: openai
+  openai:
+    base_url: "https://api.deepseek.com/v1"   # или http://127.0.0.1:11434/v1 (Ollama)
+    api_key: "..."
+    model: "deepseek-chat"
+asr:
+  provider: openai_http                        # или funasr_ws
+  openai_http:
+    base_url: "https://api.openai.com/v1"
+    api_key: "..."
+    model: "whisper-1"
+tts:
+  provider: edge                               # бесплатно, онлайн; или openai
+  edge:
+    voice: "ru-RU-SvetlanaNeural"
+```
+
+Полный список параметров с комментариями — в [`configs/config.example.yaml`](configs/config.example.yaml).
+
+### MQTT+UDP
+
+```yaml
+mqttudp:
+  enabled: true
+  mqtt_listen: "0.0.0.0:1883"
+  mqtt_external_host: "192.168.1.50"   # адрес, который увидят устройства
+  mqtt_external_port: 1883
+  udp_listen: "0.0.0.0:8884"
+  udp_external_host: "192.168.1.50"
+  udp_external_port: 8884
+  signature_key: "change-me-long-random"  # включает проверку MQTT-пароля
+  udp_probe:
+    enabled: true
+```
+
+При включённом `mqttudp` OTA выдаёт `mqtt`-блок (endpoint, client_id, username, password, publish_topic=`device-server`, subscribe_topic=`devices/p2p/<mac>`), а WebSocket остаётся доступен по прямому адресу.
+
+### Админка
+
+Включите `admin.enabled: true` и задайте `admin.token` (или env `XIAOZHI_ADMIN_TOKEN`). Откройте `http://<сервер>:8003/admin/`, введите токен — он хранится в `sessionStorage` и передаётся только в `Authorization: Bearer` к `/admin/api/*`.
+
+API: `GET /admin/api/status`, `/devices`, `/sessions`, `/config`; `POST /admin/api/providers/test`, `/reload`.
+Hot-reload (без рестарта): `chat.system_prompt`, таймауты `chat`, лимиты истории, `chat.barge_in`, `log.level` — применяются к новым сессиям; активные сессии продолжают со своим снапшотом. Провайдеры/порты/транспорты/секреты требуют рестарта.
+
+## Деплой на Raspberry Pi
+
+Сборка без CGO (arm64 / armv7) — напрямую или через `make build-arm64` / `make build-armv7`:
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/xiaozhi-go-linux-arm64 ./cmd/xiaozhi-go
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o dist/xiaozhi-go-linux-armv7 ./cmd/xiaozhi-go
+```
+
+Установка (пример):
+
+```bash
+sudo useradd -r -s /usr/sbin/nologin xiaozhi
+sudo mkdir -p /opt/xiaozhi-go/configs /opt/xiaozhi-go/data
+sudo cp dist/xiaozhi-go-linux-arm64 /opt/xiaozhi-go/xiaozhi-go
+sudo cp configs/config.example.yaml /opt/xiaozhi-go/configs/config.yaml   # отредактируйте
+sudo cp deploy/xiaozhi-go.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now xiaozhi-go
+```
+
+Docker Compose (рекомендуется):
+
+```bash
+cp configs/config.example.yaml configs/config.yaml
+cp .env.example .env   # опционально: порты и секреты XIAOZHI_*
+make docker-up         # или: docker compose up -d --build
+make docker-logs       # логи контейнера
+make docker-ps         # статус и healthcheck
+make docker-down       # остановка
+```
+
+Docker напрямую:
+
+```bash
+make docker-build      # или: docker build -t xiaozhi-go:latest .
+docker run -d --name xiaozhi-go -p 8003:8003 -p 8000:8000 -p 1883:1883 -p 8884:8884/udp \
+  -v $PWD/configs/config.yaml:/app/configs/config.yaml:ro -v xiaozhi-data:/app/data xiaozhi-go:latest
+```
+
+В образе встроен `HEALTHCHECK` через флаг `-healthcheck` (проверяет `/healthz` без curl/wget).
+
+## Тесты и замеры
+
+```bash
+make test         # go test -race ./...
+make lint         # golangci-lint run ./...
+make check        # fmt-check + vet + lint + test + build
+make bench        # бенчмарки
+make test-load    # нагрузочный тест (Q9-методика, ~30 с)
+```
+
+Или напрямую:
+
+```bash
+go build ./...
+go vet ./...
+go test ./... -race
+go test ./... -bench=. -benchmem
+XIAOZHI_LOAD_TEST=1 go test ./tests/load/ -run TestLoad -v -timeout 300s   # ~30 c, Q9-методика
+```
+
+Итоги локальных замеров на Apple M2 Max (macOS arm64, mock-провайдеры) — в [docs/benchmarks.md](docs/benchmarks.md): idle RSS ≈ 12.9 МБ, 5 одновременных сессий ≈ 25–29 МБ, 0 ошибок на 150 реплик, p95 полного хода ≈ 125 мс (из них ~60 мс — обязательный темп 2 Opus-кадров по 60 мс). Baseline upstream в Docker на этой машине ещё не снят (см. раздел «Статус» в benchmarks).
+
+## Документация
+
+- [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — OTA, WebSocket, MQTT+UDP, авторизация, состояния реплик/abort, форматы аудио.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — компоненты, потоки данных, контексты/поколения реплик, память, reload.
+- [`docs/benchmarks.md`](docs/benchmarks.md) — методика Q9 и результаты.
+- [`docs/tasks/go-xiaozhi-core/`](docs/tasks/go-xiaozhi-core/) — ТЗ, вопросы/ответы, план, отчёты ревью и журнал выполнения.
+
+## Структура репозитория
+
+```
+cmd/xiaozhi-go/          точка входа
+internal/config/         YAML-конфиг, валидация, маскирование, reload
+internal/logging/        slog
+internal/protocol/       JSON-сообщения, UDP-заголовок, probe v2, OTA
+internal/auth/           WS HMAC-токен, MQTT-подпись пароля
+internal/audio/          pion/opus codec, PCM/ресемплинг/mp3/wav
+internal/vad/            energy VAD
+internal/asr/            openai_http, funasr_ws
+internal/llm/            OpenAI-compatible SSE
+internal/tts/            edge-tts-go, OpenAI-compatible TTS
+internal/dialog/         splitter, JSONL-история
+internal/device/         реестр устройств
+internal/session/        машина состояний сессии и голосовой конвейер
+internal/server/         HTTP (OTA/healthz) и WebSocket
+internal/mqttbroker/     минимальный встроенный MQTT-брокер (auth, ACL)
+internal/mqttclient/     минимальный MQTT-клиент (тесты, симулятор)
+internal/mqttudp/        UDP-транспорт (AES-128-CTR, sequence, probe)
+internal/admin/          встроенная админка (HTML + JSON API)
+internal/app/            сборка приложения, reload, Backend админки
+examples/simdevice/      симулятор устройства (WS и MQTT+UDP)
+tests/e2e/               сквозные тесты через приложение
+tests/load/              нагрузочный тест/замеры (Q9)
+```
+
+## Ограничения и безопасность
+
+- Проект не проходил оценку безопасности; для публичного развёртывания используйте токены (`server.auth`, `admin.token`, `mqttudp.signature_key`) и firewall/VPN. Админка без токена выключена (404).
+- Аудио в MQTT+UDP шифруется AES-128-CTR без аутентификации (как в upstream gateway); probe v2 использует HMAC-SHA256.
+- В MVP нет серверного AEC: при ASR-barge-in эхо TTS, распознанное как речь, может прервать ответ — используйте `chat.barge_in: none`, режим `manual` или ждите этап 2.
+- Внешние API (ASR/LLM/TTS) — на вашей ответственности; ключи не логируются и маскируются в админке.
+- EdgeTTS-провайдер реализован через `github.com/difyz9/edge-tts-go`; в автотестах проверяется только OpenAI-совместимый TTS (EdgeTTS требует сети).
+
+## Лицензия и благодарности
+
+MIT (см. [`LICENSE`](LICENSE)). Протоколы и формат конфигурации основаны на MIT-проектах [xinnan-tech/xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server) и [xinnan-tech/xiaozhi-mqtt-gateway](https://github.com/xinnan-tech/xiaozhi-mqtt-gateway) (совместимость с прошивкой [78/xiaozhi-esp32](https://github.com/78/xiaozhi-esp32)); исходный код upstream не копировался.
