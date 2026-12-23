@@ -1,0 +1,39 @@
+services:
+  xiaozhi-go:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${XIAOZHI_IMAGE:-xiaozhi-go:latest}
+    container_name: xiaozhi-go
+    restart: unless-stopped
+    ports:
+      - "${XIAOZHI_HTTP_PORT:-8003}:8003"
+      - "${XIAOZHI_WS_PORT:-8000}:8000"
+      - "${XIAOZHI_MQTT_PORT:-1883}:1883"
+      - "${XIAOZHI_UDP_PORT:-8884}:8884/udp"
+    environment:
+      XIAOZHI_SERVER_AUTH_SECRET: ${XIAOZHI_SERVER_AUTH_SECRET:-}
+      XIAOZHI_ASR_API_KEY: ${XIAOZHI_ASR_API_KEY:-}
+      XIAOZHI_LLM_API_KEY: ${XIAOZHI_LLM_API_KEY:-}
+      XIAOZHI_TTS_API_KEY: ${XIAOZHI_TTS_API_KEY:-}
+      XIAOZHI_MQTT_SIGNATURE_KEY: ${XIAOZHI_MQTT_SIGNATURE_KEY:-}
+      XIAOZHI_ADMIN_TOKEN: ${XIAOZHI_ADMIN_TOKEN:-}
+    volumes:
+      - ${XIAOZHI_CONFIG:-./configs/config.yaml}:/app/configs/config.yaml:ro
+      - xiaozhi-data:/app/data
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/app/xiaozhi-go", "-config", "/app/configs/config.yaml", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  xiaozhi-data: {}

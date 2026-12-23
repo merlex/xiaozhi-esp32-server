@@ -1,0 +1,15 @@
+.git
+.reference
+.venv
+.idea
+.env
+docs
+README.md
+Makefile
+docker-compose*.yml
+configs/config.yaml
+data
+dist
+coverage.out
+*.test
+.DS_Store

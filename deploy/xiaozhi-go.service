@@ -1,0 +1,25 @@
+[Unit]
+Description=xiaozhi-go backend for xiaozhi-esp32 devices
+Documentation=https://github.com/xinnan-tech/xiaozhi-esp32-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xiaozhi
+Group=xiaozhi
+WorkingDirectory=/opt/xiaozhi-go
+ExecStart=/opt/xiaozhi-go/xiaozhi-go -config /opt/xiaozhi-go/configs/config.yaml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+# Hardening (adjust paths to your layout)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/xiaozhi-go/data
+
+[Install]
+WantedBy=multi-user.target

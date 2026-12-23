@@ -1,0 +1,91 @@
+# Архитектура xiaozhi-go
+
+## Обзор
+
+Один статический Go-бинарь (без CGO) содержит:
+
+```
+cmd/xiaozhi-go ── internal/app
+                    ├── internal/server (HTTP: OTA/healthz/admin + WebSocket /xiaozhi/v1/)
+                    ├── internal/mqttudp (встроенный MQTT-брокер + UDP-транспорт)
+                    ├── internal/admin (HTML+JSON API, Bearer)
+                    └── internal/runtime (атомарный снапшот Deps: Cfg + провайдеры + сторы)
+                              │
+        ┌─────────────────────┴─────────────────────────┐
+        ▼                                               ▼
+  internal/session (на сессию)                 провайдеры (stateless)
+    ├── internal/audio (pion/opus, PCM, resample)  ├── internal/asr (openai_http, funasr_ws)
+    ├── internal/vad (energy)                      ├── internal/llm (OpenAI-compatible SSE)
+    ├── internal/dialog (splitter, JSONL)          └── internal/tts (edge, openai)
+    └── internal/protocol
+```
+
+## Жизненный цикл сессии
+
+- **WebSocket:** `internal/server/ws.go` принимает `/xiaozhi/v1/`, проверяет auth (HMAC-токен/whitelist), создаёт `session.Session` + `wsOutput`. Read-loop запускает `sess.EnqueueJSON/EnqueueAudio`; `session.Run(ctx)` крутит событийный цикл.
+- **MQTT+UDP:** `internal/mqttudp` поднимает встроенный MQTT-брокер (`internal/mqttbroker`) и UDP-сокет. На `hello` (version 3, валидные `features`) создаёт `connectionId`/`key`/`nonce`, регистрирует `entry` в картах `entries` (по `connectionId`) и `byClient`, создаёт сессию с `udpOutput`, затем передаёт `hello` в сессию. UDP-датаграммы расшифровываются и попадают в `sess.EnqueueAudio`; исходящее аудио шифруется и уходит на зафиксированный адрес устройства.
+- Оба транспорта сходятся в один и тот же `session.Session` и голосовой конвейер; различаются только `Output` (JSON/бинарные кадры) и wire-кодек (WS: `opus`/`pcm`; MQTT+UDP: только `opus`).
+
+## Поток реплики
+
+1. Аудио-кадры → decode (Opus) / raw PCM → `processPCM`.
+2. VAD (auto/realtime) или `listen stop` (manual) → `finishUtterance` → `startASR` (горутина, `asr_timeout`).
+3. `evASRResult` → `handleUserText`:
+   - если активна реплика и `barge_in=asr` и режим != `manual` → `abortCurrent()` затем `startTurn`;
+   - иначе при активной реплике — игнор; иначе `startTurn`.
+4. `startTurn`: `nextTurnID++`, `currentTurnID=turnID`, `turnCtx=WithCancel(connCtx)`, запись user-реплики в историю, `stt`, запуск `runTurn` (горутина).
+5. `runTurn`:
+   - горутина LLM: `llm.Stream(turnCtx, msgs, onDelta)` → `dialog.Splitter` → предложения в канал (буфер 16);
+   - для каждого предложения: `tts.Synthesize` (таймаут) → ресемплинг в 16 кГц → нарезка/паддинг до 960 сэмплов → Opus (`EncodeSILK` WB) или PCM (1920 Б) → `tts sentence_start` → кадры в `outQueue` (буфер 32, backpressure);
+   - при первом кадре — событие `evAudioStarted` (event loop выставляет `lastPlayingTurnID` и state=speaking);
+   - после закрытия канала предложений — ожидание отправки/дропа всех кадров (`audioWG`), затем `evTurnFinished` (только если `turnID == currentTurnID`): `tts stop`, запись assistant-реплики, `currentTurnID=0`.
+6. `audioSender` (горутина на сессию): отправляет кадры с темпом 60 мс (первые 2 — бурст), перед отправкой проверяет `frame.turnID == currentTurnID`, иначе дропает и вызывает `done()`.
+7. `abortCurrent`: `turnCancel()`, `currentTurnID=0`, дренаж `outQueue` (с вызовом `done`), `tts stop`. `lastPlayingTurnID` не сбрасывается — см. правила abort в `docs/PROTOCOL.md` §3.
+
+## Контексты и отмена
+
+- `connCtx` — на соединение (отменяется при закрытии/таймауте/`goodbye`).
+- `turnCtx` — на реплику, дочерний `connCtx`; отменяется при `abort`, barge-in, завершении, закрытии соединения.
+- Все результаты LLM/TTS проверяются по `turnID == currentTurnID` перед `tts stop`/записью в историю; запоздалые дельты/результаты отбрасываются.
+- `goleak` в тестах пакета `session` проверяет отсутствие утечек горутин.
+
+## Очереди и лимиты
+
+| Что | Размер | Поведение при переполнении |
+|---|---|---|
+| `events` (JSON/аудио/внутренние события) | 256 | дроп + метрика `dropped_frames` |
+| `outQueue` (исходящие аудио-кадры) | 32 | backpressure для TTS-горутины |
+| LLM → TTS предложения | 16 | backpressure для LLM-стрима |
+| JSON ≤ 64 КиБ; WS Opus-кадр ≤ 8 КиБ; WS PCM ≤ 32000 Б; UDP датаграмма ≤ 2048 Б, payload ≤ 1200 Б | — | дроп |
+
+Память: event-loop владеет состоянием сессии без блокировок; общие данные (провайдеры, сторы) неизменяемы или защищены мьютексом; `pion/opus` энкодер создаётся на реплику (аллокации ~222 КБ/кадр — см. §8.6 плана), декодер — на сессию.
+
+## Хранилище
+
+- `data/devices/<sanitized device>/history.jsonl` — сообщения `{role, content, ts}` (JSONL, append-only; чтение с игнором битых строк; окно `max_history_messages`/`max_history_chars`).
+- `data/devices/registry.json` — реестр устройств (`device_id`, `last_seen`, `sessions`, `last_addr`), атомарная запись через tmp+rename.
+- Активные сессии — в памяти (`internal/sessionreg`), доступны в админке.
+
+## Конфигурация и reload
+
+- `internal/config.Load` → дефолты → YAML → env-overrides (`XIAOZHI_*`) → `Validate`.
+- `runtime.Provider` хранит `atomic.Pointer[Deps]` (Cfg + ASR/LLM/TTS + сторы + метрики). Новые сессии берут актуальный снапшот; активные продолжают со своим.
+- `App.Reload` (админка `POST /admin/api/reload`): перечитывает файл, валидирует, собирает новые провайдеры, атомарно подменяет снапшот, обновляет `log.level`. Изменения портов/транспортов/секретов требуют рестарта.
+- `Cfg.Masked()` маскирует `*secret*`, `*token*`, `api_key`, `signature_key`, `password` → `***`.
+
+## Админка
+
+- `GET /admin/` — публичная статическая HTML-оболочка (`embed`), без данных и секретов; при выключенной админке (`admin.enabled=false` или пустой `admin.token`) маршрут не регистрируется → 404.
+- Токен вводится в UI, хранится в `sessionStorage`, передаётся только в `Authorization: Bearer` к `/admin/api/*`.
+- API: `status`, `devices`, `sessions`, `config`, `providers/test` (POST), `reload` (POST). Без токена — 401; >10 неудач с одного IP за минуту — 429.
+
+## Метрики
+
+`internal/metrics`: `uptime_sec`, `goroutines`, `rss_bytes` (`/proc/self/statm` на Linux, иначе `MemStats.Sys`), heap, `active_sessions`, `total_sessions`, `turns`, `dropped_frames`, `errors`, тайминги по этапам (`asr`, `tts`, `send_audio` и т.п. — count/avg_ms/max_ms).
+
+## Тестирование
+
+- `internal/*` — юнит- и интеграционные тесты с моками (config, protocol, auth, audio golden fixtures libopus, asr, llm, tts, session с fakes, mqttbroker, mqttudp интеграционный, server OTA/WS auth/e2e, admin).
+- `tests/e2e` — сквозной прогон через `app.App` (mock OpenAI-провайдеры): OTA → MQTT+UDP и WS, probe, админка.
+- `tests/load` — нагрузочный тест по методике Q9 (включается `XIAOZHI_LOAD_TEST=1`).
+- `examples/simdevice` — ручной симулятор устройства (WS и MQTT+UDP).

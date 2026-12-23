@@ -1,0 +1,174 @@
+# Протокол xiaozhi-go
+
+Совместимость: прошивка xiaozhi-esp32 (OTA + WebSocket `/xiaozhi/v1/` + MQTT+UDP по протоколу `xiaozhi-mqtt-gateway`). Источники: `.reference/xiaozhi-esp32-server`, `.reference/xiaozhi-mqtt-gateway` (см. план `docs/tasks/go-xiaozhi-core/plan.md`).
+
+## 1. HTTP
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| POST | `/xiaozhi/ota/` | OTA: параметры подключения + `server_time` + `firmware` |
+| GET | `/healthz` | `{"status":"ok"}` |
+| GET | `/admin/` | HTML-оболочка админки (если админка включена, иначе 404) |
+| * | `/admin/api/*` | JSON API под `Authorization: Bearer <admin.token>` |
+
+### OTA `POST /xiaozhi/ota/`
+
+Заголовки: `device-id` (обязателен), `client-id` (по умолчанию = device-id), `device-model`/`model` (или `board.type`/`model` из тела); версия — `device-version`/`application.version` (по умолчанию `0.0.0`). Тело — JSON (опционально).
+
+Ответ:
+
+```json
+{
+  "server_time": {"timestamp": 1766500000000, "timezone_offset": 480},
+  "firmware": {"version": "1.0.0", "url": ""},
+  "websocket": {"url": "ws://host:8000/xiaozhi/v1/", "token": "..."}
+}
+```
+
+или при включённом `mqttudp`:
+
+```json
+{
+  "server_time": {"timestamp": 1766500000000, "timezone_offset": 480},
+  "firmware": {"version": "1.0.0", "url": ""},
+  "mqtt": {
+    "endpoint": "host:1883",
+    "client_id": "GID_<model>@@@<mac_safe>@@@<mac_safe>",
+    "username": "<base64(JSON {\"ip\":\"unknown\"})>",
+    "password": "<base64(HMAC-SHA256(mqtt_signature_key, client_id|username)) или \"\">",
+    "publish_topic": "device-server",
+    "subscribe_topic": "devices/p2p/<mac_safe>"
+  }
+}
+```
+
+`mac_safe` — `device-id`, в котором `:` заменено на `_`; `model_safe` — `device-model`, где `:` и пробел заменены на `_`.
+Пароль MQTT подписывается при непустом `mqttudp.signature_key` **независимо** от `server.auth.enabled`.
+
+Токен WebSocket (upstream HMAC, не JWT):
+
+```
+token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device_id + "|" + ts)) + "." + ts
+```
+
+Выдаётся, если `server.auth.enabled` и (`allowed_devices` пуст или устройство не в списке). Устройство из `allowed_devices` допускается без токена.
+
+## 2. WebSocket `/xiaozhi/v1/`
+
+Заголовки/query: `device-id` (обязателен), `client-id`, `authorization: Bearer <token>`.
+Проверка auth: если `allowed_devices` непуст и устройство в списке — доступ без токена; иначе нужен валидный токен (подпись + срок `expire_seconds`, по умолчанию 30 дней).
+
+Лимиты: JSON ≤ 64 КиБ; бинарный фрейм `opus` ≤ 8 КиБ; `pcm` ≤ 32000 байт (нечётный хвост обрезается, превышение — дроп).
+
+### Handshake
+
+Устройство → сервер:
+
+```json
+{"type":"hello","version":1,"transport":"websocket",
+ "audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":60},
+ "features":{"aec":false}}
+```
+
+Сервер → устройство:
+
+```json
+{"type":"hello","version":1,"transport":"websocket","session_id":"<hex>",
+ "audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":60}}
+```
+
+Формат `pcm` эхом возвращается как `pcm` (PCM s16le 16 кГц моно). До `hello` остальные сообщения игнорируются.
+
+### Сообщения сервер → устройство
+
+- `{"type":"stt","text":"...","session_id":"..."}`
+- `{"type":"tts","state":"start|sentence_start|stop","session_id":"...","text":"..."}`
+- `{"type":"pong","timestamp":"YYYY-MM-DD HH:MM:SS"}`
+- `{"type":"error","message":"..."}`
+- бинарные фреймы: `opus` — пакеты SILK WB 16 кГц/60 мс (960 сэмплов), `pcm` — 1920 байт (60 мс s16le 16 кГц). Отправка с темпом 60 мс/кадр (первые 2 кадра — немедленный бурст).
+
+### Сообщения устройство → сервер
+
+- `{"type":"listen","state":"start|stop|detect","mode":"auto|manual|realtime","text":"..."}`
+  - `start` — сброс аудиосостояний и буферов; `stop` — завершить накопленную реплику (manual/VAD); `detect` — сброс + если есть `text`, запустить реплику с этим текстом.
+- `{"type":"abort"}` — прерывание (см. §3).
+- `{"type":"ping"}` → `pong`.
+- `{"type":"goodbye"}` — закрыть сессию.
+
+### Аудио
+
+- Вход `opus`: Opus-пакет 16 кГц (ожидается 60 мс = 960 сэмплов), декодируется `pion/opus`.
+- Вход `pcm`: сырой s16le 16 кГц моно; в `manual`-режиме накапливается до `listen stop`, в `auto/realtime` — VAD-сегментация.
+- VAD: энергетический детектор (средняя |амплитуда| ≥ `vad.energy.threshold`); начало речи — `speech_frames` подряд voiced-кадров; конец — `silence_frames` подряд тишины; `pre_roll_frames` кадров до начала речи включаются в реплику; минимум `min_utterance_ms`.
+
+## 3. Состояние реплик, abort и barge-in
+
+- `nextTurnID` — монотонный генератор; новая реплика: `nextTurnID++`, `currentTurnID = nextTurnID`.
+- `currentTurnID` — активная реплика (`thinking`/`speaking`), `0` в простое / после abort / завершения.
+- `lastPlayingTurnID` — `turnID` последнего аудиопотока: выставляется, когда первый аудио-чанк реплики готов к отправке; **не сбрасывается** при abort/завершении/простое (аналог `audio_flow_control["sentence_id"]` upstream).
+- Явный `abort` (без `sentence_id` в сообщении):
+  1. если `lastPlayingTurnID != 0 && lastPlayingTurnID != currentTurnID` → поздний abort, игнорируется;
+  2. иначе если `currentTurnID != 0` → отмена активной реплики: `cancel(turnCtx)`, очистка очередей, `tts stop`, `currentTurnID=0`;
+  3. иначе (простой) — игнорируется.
+  - Документированный компромисс upstream: настоящий abort во время `thinking` новой реплики, когда `lastPlayingTurnID` ещё указывает на предыдущую реплику, игнорируется; после первого аудио-чанка новой реплики abort работает.
+- ASR-barge-in (`chat.barge_in: "asr"`, по умолчанию; режим не `manual`): новая распознанная реплика при `currentTurnID != 0` отменяет текущую реплику (очереди, `tts stop`) и запускает новую. В `manual` или `barge_in: "none"` новая реплика во время активной игнорируется.
+- `features.aec` логируется, но в MVP не включает VAD-abort (серверный AEC вне MVP). Поэтому эхо TTS, не распознанное как новая речь, не прерывает ответ.
+
+## 4. MQTT+UDP
+
+### MQTT
+
+- Брокер встроен в процесс (`mqttudp.mqtt_listen`). Поддерживается MQTT 3.1.1 (level 4) / 3.1 (level 3), QoS 0/1; QoS 2 и level 5 закрывают соединение.
+- CONNECT: `client_id` = `GID_<model>@@@<mac_safe>@@@<uuid>` (3 непустые части через `@@@`), `username` = base64(JSON-объект). Если `mqttudp.signature_key` непуст — `password` обязан совпадать с `base64(HMAC-SHA256(key, client_id + "|" + username))`; иначе legacy-режим (пароль не проверяется, предупреждение в лог на старте).
+- ACL: публикация разрешена только в `device-server`; подписка — только на `devices/p2p/<mac_safe>` из `client_id`. Нарушение — закрытие соединения.
+- Устройство публикует JSON-сообщения в `device-server` (те же `hello`/`listen`/`abort`/`goodbye`); сервер публикует JSON в `devices/p2p/<mac_safe>`.
+
+### Hello (MQTT)
+
+Устройство → сервер (QoS 0/1, topic `device-server`):
+
+```json
+{"type":"hello","version":3,"transport":"udp",
+ "audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":60},
+ "features":{"udp_probe":true}}
+```
+
+- `version` обязан быть `3` (иначе соединение закрывается).
+- `audio_params.format` — только `opus` (`pcm` → `error` + закрытие).
+- `features`: если присутствует — обязан быть JSON-объектом; `features.udp_probe` — boolean. Невалидно → `{"type":"error","message":"invalid features: ..."}` + закрытие.
+- Probe включается только при `mqttudp.udp_probe.enabled == true && features.udp_probe === true`; отсутствие `features` или `udp_probe:false` → legacy-режим (probe выключен, `features` в ответе нет).
+
+Сервер → устройство (publish в `devices/p2p/<mac_safe>`):
+
+```json
+{"type":"hello","version":3,"session_id":"...","transport":"udp",
+ "udp":{"server":"host","port":8884,"encryption":"aes-128-ctr",
+        "key":"<32 hex>","nonce":"<32 hex>"},
+ "audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":60},
+ "features":{"udp_probe":true}}
+```
+
+- `key` — 16 случайных байт (hex).
+- `nonce` — hex заголовка, сформированного `generateUdpHeader(0,0,0)`: `01 00 00 00 <connectionId BE4> 00000000 00000000` (содержит `connectionId` в байтах 4–7).
+- `features` присутствует только при включённом probe.
+
+### UDP-аудио
+
+Заголовок 16 байт (big-endian):
+
+| Смещение | Размер | Поле |
+|---|---|---|
+| 0 | 1 | type = `0x01` (audio), `0x02` PING, `0x03` PONG |
+| 1 | 1 | flags = `0x00` |
+| 2 | 2 | payloadLen (uint16) |
+| 4 | 4 | connectionId (uint32) |
+| 8 | 4 | timestamp (uint32, мс) |
+| 12 | 4 | sequence (uint32) |
+
+- Аудио-датаграмма: `header || AES-128-CTR(payload, key, IV=header)`. Проверка `len(datagram) == 16 + payloadLen`, `payloadLen ∈ [1, 1200]`, датаграмма ≤ 2048 байт.
+- `connectionId` привязывает пакет к сессии. Адрес/порт устройства фиксируется по первому валидному пакету (пакеты с другого адреса дропаются).
+- Sequence-фильтр wrap-safe: принимается первый пакет или `int32(seq - lastSeq) > 0`; иначе дроп.
+- AES-CTR не аутентифицирует payload (как в upstream gateway): неверный ключ даёт мусор без ошибки; Opus-декодер обычно такой мусор отбрасывает, но это не криптографическая проверка.
+- Исходящее аудио: `timestamp = now_ms mod 2^32`, `sequence` инкрементируется на пакет.
+- Probe v2 (32 байта): `type=0x02|0x03, flags=0, payload_len=16, ssrc=connectionId, reserved=0, probe_seq>=1, tag=HMAC-SHA256(key, header[0:16])[0:16]`. На валидный PING сервер отвечает PONG с теми же `ssrc`/`probe_seq`; невалидный тег/поля — дроп.
+- Сессия закрывается по `goodbye`, разрыву MQTT, `udp_timeout` без валидных пакетов или `chat.idle_timeout`.

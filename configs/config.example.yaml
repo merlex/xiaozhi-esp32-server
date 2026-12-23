@@ -1,0 +1,99 @@
+# xiaozhi-go example configuration.
+# Copy to configs/config.yaml (or pass -config) and adjust.
+# Secrets can also be provided via env:
+#   XIAOZHI_SERVER_AUTH_SECRET, XIAOZHI_ASR_API_KEY, XIAOZHI_LLM_API_KEY,
+#   XIAOZHI_TTS_API_KEY, XIAOZHI_MQTT_SIGNATURE_KEY, XIAOZHI_ADMIN_TOKEN
+
+server:
+  http_listen: "0.0.0.0:8003"   # OTA + healthz + admin
+  ws_listen: "0.0.0.0:8000"     # WebSocket /xiaozhi/v1/
+  public_ws_url: ""              # optional: ws://host:8000/xiaozhi/v1/
+  timezone_offset: 8             # hours; OTA returns timezone_offset * 60 minutes
+  auth:                          # WebSocket auth (upstream HMAC token, not JWT)
+    enabled: false
+    secret: ""
+    expire_seconds: 2592000      # 30 days
+    allowed_devices: []          # devices listed here are allowed without a token
+
+admin:                           # built-in lightweight admin at /admin/ (disabled if token empty)
+  enabled: true
+  token: ""                      # set a secret token to enable
+
+log:
+  level: "info"                  # debug | info | warn | error (hot-reloadable)
+  format: "text"                 # text | json
+
+chat:
+  system_prompt: "You are a helpful voice assistant. Answer briefly and naturally."
+  barge_in: "asr"                # asr (default: new recognized utterance interrupts playback) | none
+  idle_timeout: "120s"           # close idle sessions after this period (0 = disabled)
+  asr_timeout: "30s"
+  llm_timeout: "60s"
+  tts_timeout: "30s"
+  max_history_messages: 20
+  max_history_chars: 4000
+  history_dir: "data/devices"
+  registry_file: "data/devices/registry.json"
+
+vad:
+  provider: "energy"
+  energy:
+    threshold: 500               # mean absolute amplitude (int16 scale)
+    speech_frames: 3             # consecutive voiced 60ms frames to start speech
+    silence_frames: 8            # consecutive silent 60ms frames to end utterance
+    pre_roll_frames: 4
+    min_utterance_ms: 200
+
+asr:
+  provider: "openai_http"        # openai_http | funasr_ws
+  openai_http:                   # OpenAI-compatible POST {base_url}/audio/transcriptions
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    model: "whisper-1"
+    language: ""
+    timeout: "30s"
+  funasr_ws:                     # upstream FunASR Server WebSocket protocol
+    url: "ws://127.0.0.1:10095"
+    api_key: "none"
+    timeout: "30s"
+
+llm:
+  provider: "openai"             # OpenAI-compatible /chat/completions (DeepSeek, Ollama, etc.)
+  openai:
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    model: "gpt-4o-mini"
+    temperature: 0.7
+    max_tokens: 512
+    timeout: "60s"
+    extra_headers: {}
+
+tts:
+  provider: "edge"               # edge | openai
+  edge:                          # free Microsoft Edge TTS (online)
+    voice: "zh-CN-XiaoxiaoNeural"
+    rate: "+0%"
+    volume: "+0%"
+    pitch: "+0Hz"
+    connect_timeout: 10
+    receive_timeout: 60
+  openai:                        # OpenAI-compatible POST {base_url}/audio/speech, response_format: pcm
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    model: "tts-1"
+    voice: "alloy"
+    response_format: "pcm"
+    timeout: "30s"
+
+mqttudp:                         # embedded MQTT+UDP gateway (xiaozhi-mqtt-gateway protocol)
+  enabled: false
+  mqtt_listen: "0.0.0.0:1883"
+  mqtt_external_host: "127.0.0.1"  # host given to devices in OTA / hello
+  mqtt_external_port: 1883
+  udp_listen: "0.0.0.0:8884"
+  udp_external_host: "127.0.0.1"
+  udp_external_port: 8884
+  signature_key: ""              # if set: MQTT password = Base64(HMAC-SHA256(key, client_id|username))
+  udp_timeout: "30s"
+  udp_probe:
+    enabled: true

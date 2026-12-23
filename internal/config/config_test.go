@@ -1,0 +1,143 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func writeTemp(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestLoadDefaultsAndPartialOverride(t *testing.T) {
+	p := writeTemp(t, `
+server:
+  http_listen: "127.0.0.1:18003"
+chat:
+  idle_timeout: "45s"
+`)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Server.HTTPListen != "127.0.0.1:18003" {
+		t.Fatalf("http_listen=%q", cfg.Server.HTTPListen)
+	}
+	if cfg.Server.WSListen != "0.0.0.0:8000" {
+		t.Fatalf("default ws_listen lost: %q", cfg.Server.WSListen)
+	}
+	if cfg.Chat.IdleTimeout.D() != 45*time.Second {
+		t.Fatalf("idle_timeout=%v", cfg.Chat.IdleTimeout.D())
+	}
+	if cfg.Chat.BargeIn != "asr" {
+		t.Fatalf("default barge_in=%q", cfg.Chat.BargeIn)
+	}
+	if !cfg.MQTTUDP.UDPProbe.Enabled {
+		t.Fatalf("default udp_probe.enabled must be true")
+	}
+	if cfg.AdminEnabled() {
+		t.Fatalf("admin must be disabled by default")
+	}
+}
+
+func TestValidateErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"barge_in", "chat:\n  barge_in: voice\n", "barge_in"},
+		{"auth_no_secret", "server:\n  auth:\n    enabled: true\n", "auth.secret"},
+		{"vad_provider", "vad:\n  provider: silero\n", "vad.provider"},
+		{"asr_provider", "asr:\n  provider: whisper\n", "asr.provider"},
+		{"llm_url", "llm:\n  openai:\n    base_url: \"\"\n", "llm.openai"},
+		{"tts_voice", "tts:\n  edge:\n    voice: \"\"\n", "tts.edge.voice"},
+		{"tts_format", "tts:\n  provider: openai\n  openai:\n    response_format: opus\n", "response_format"},
+		{"bad_duration", "chat:\n  idle_timeout: \"soon\"\n", "invalid duration"},
+		{"mqtt_port", "mqttudp:\n  enabled: true\n  mqtt_listen: \"bad-addr\"\n", "mqtt_listen"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeTemp(t, tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestAdminEnabledAndMasking(t *testing.T) {
+	p := writeTemp(t, `
+admin:
+  enabled: true
+  token: "admin-secret"
+server:
+  auth:
+    enabled: true
+    secret: "ws-secret"
+asr:
+  openai_http:
+    api_key: "asr-key"
+llm:
+  openai:
+    api_key: "llm-key"
+tts:
+  openai:
+    api_key: "tts-key"
+mqttudp:
+  enabled: true
+  signature_key: "mqtt-key"
+`)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AdminEnabled() {
+		t.Fatal("admin should be enabled")
+	}
+	m := cfg.Masked()
+	flat := strings.ToLower(strings.Join(flatten(m, ""), "|"))
+	for _, secret := range []string{"admin-secret", "ws-secret", "asr-key", "llm-key", "tts-key", "mqtt-key"} {
+		if strings.Contains(flat, secret) {
+			t.Fatalf("secret %q leaked into masked config: %s", secret, flat)
+		}
+	}
+	if !strings.Contains(flat, "***") {
+		t.Fatalf("masked config should contain ***: %s", flat)
+	}
+}
+
+func flatten(v any, prefix string) []string {
+	var out []string
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, val := range tv {
+			out = append(out, flatten(val, prefix+"."+k)...)
+		}
+	case string:
+		if tv != "" {
+			out = append(out, prefix+"="+tv)
+		}
+	}
+	return out
+}
+
+func TestEnvOverrides(t *testing.T) {
+	t.Setenv("XIAOZHI_ADMIN_TOKEN", "env-token")
+	t.Setenv("XIAOZHI_LLM_API_KEY", "env-llm")
+	cfg, err := Load(writeTemp(t, "admin:\n  enabled: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Admin.Token != "env-token" || cfg.LLM.OpenAI.APIKey != "env-llm" {
+		t.Fatalf("env override failed: %q %q", cfg.Admin.Token, cfg.LLM.OpenAI.APIKey)
+	}
+}

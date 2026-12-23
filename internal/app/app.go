@@ -1,0 +1,208 @@
+// Package app wires all components together.
+package app
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/merlex/xiaozhi-esp32-server/internal/admin"
+	"github.com/merlex/xiaozhi-esp32-server/internal/asr"
+	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/device"
+	"github.com/merlex/xiaozhi-esp32-server/internal/dialog"
+	"github.com/merlex/xiaozhi-esp32-server/internal/llm"
+	"github.com/merlex/xiaozhi-esp32-server/internal/logging"
+	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
+	"github.com/merlex/xiaozhi-esp32-server/internal/mqttudp"
+	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
+	"github.com/merlex/xiaozhi-esp32-server/internal/server"
+	"github.com/merlex/xiaozhi-esp32-server/internal/sessionreg"
+	"github.com/merlex/xiaozhi-esp32-server/internal/tts"
+)
+
+const Version = "0.1.0"
+
+// App is the running server application.
+type App struct {
+	configPath string
+	logger     *slog.Logger
+	levelVar   *slog.LevelVar
+	prov       *xruntime.Provider
+	metrics    *metrics.Metrics
+	sessions   *sessionreg.Registry
+	devices    *device.Registry
+	history    *dialog.Store
+	httpSrv    *server.HTTP
+	wsSrv      *server.WS
+	mqttSvc    *mqttudp.Service
+}
+
+// New loads config and builds the application (without starting listeners).
+func New(configPath string) (*App, error) {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return nil, err
+	}
+	logger, lv := logging.New(cfg.Log.Level, cfg.Log.Format)
+	m := metrics.New()
+	sessions := sessionreg.New()
+	devices := device.NewRegistry(cfg.Chat.RegistryFile)
+	history := dialog.NewStore(cfg.Chat.HistoryDir)
+	deps, err := xruntime.Build(cfg, logger, history, devices, sessions, m)
+	if err != nil {
+		return nil, err
+	}
+	prov := xruntime.NewProvider(deps)
+	a := &App{
+		configPath: configPath,
+		logger:     logger,
+		levelVar:   lv,
+		prov:       prov,
+		metrics:    m,
+		sessions:   sessions,
+		devices:    devices,
+		history:    history,
+	}
+	if cfg.MQTTUDP.Enabled {
+		a.mqttSvc = mqttudp.New(prov, logger)
+	}
+	var adminH *admin.Handler
+	if cfg.AdminEnabled() {
+		adminH = admin.New(cfg.Admin.Token, a, logger)
+	}
+	a.httpSrv = server.NewHTTP(prov, adminH, logger)
+	a.wsSrv = server.NewWS(prov, logger)
+	return a, nil
+}
+
+// Run starts listeners and blocks until ctx is cancelled, then shuts down.
+func (a *App) Run(ctx context.Context) error {
+	cfg := a.prov.Get().Cfg
+	if a.mqttSvc != nil {
+		if err := a.mqttSvc.Start(ctx); err != nil {
+			return err
+		}
+	}
+	if err := a.wsSrv.Start(); err != nil {
+		a.shutdown()
+		return err
+	}
+	if err := a.httpSrv.Start(); err != nil {
+		a.shutdown()
+		return err
+	}
+	a.logger.Info("xiaozhi-go started", "version", Version,
+		"http", a.httpSrv.Addr(), "ws", a.wsSrv.Addr(),
+		"mqttudp", cfg.MQTTUDP.Enabled, "admin", cfg.AdminEnabled())
+	<-ctx.Done()
+	a.shutdown()
+	return nil
+}
+
+func (a *App) shutdown() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = a.httpSrv.Shutdown(ctx)
+	_ = a.wsSrv.Shutdown(ctx)
+	if a.mqttSvc != nil {
+		a.mqttSvc.Close()
+	}
+}
+
+// HTTPAddr returns the bound HTTP address (after Run/Start).
+func (a *App) HTTPAddr() string { return a.httpSrv.Addr() }
+
+// WSAddr returns the bound WS address.
+func (a *App) WSAddr() string { return a.wsSrv.Addr() }
+
+// Reload re-reads the config file and atomically swaps providers/config for new sessions.
+func (a *App) Reload() error {
+	cfg, err := config.Load(a.configPath)
+	if err != nil {
+		return err
+	}
+	deps, err := xruntime.Build(cfg, a.logger, a.history, a.devices, a.sessions, a.metrics)
+	if err != nil {
+		return err
+	}
+	a.prov.Set(deps)
+	a.levelVar.Set(logging.ParseLevel(cfg.Log.Level))
+	a.logger.Info("config reloaded", "providers", cfg.ASR.Provider+"/"+cfg.LLM.Provider+"/"+cfg.TTS.Provider)
+	return nil
+}
+
+// --- admin.Backend implementation ---
+
+func (a *App) Status() map[string]any {
+	snap := a.metrics.Snapshot()
+	snap["version"] = Version
+	cfg := a.prov.Get().Cfg
+	snap["mqttudp_enabled"] = cfg.MQTTUDP.Enabled
+	snap["asr_provider"] = cfg.ASR.Provider
+	snap["llm_provider"] = cfg.LLM.Provider
+	snap["tts_provider"] = cfg.TTS.Provider
+	return snap
+}
+
+func (a *App) Devices() any { return a.devices.List() }
+
+func (a *App) Sessions() any { return a.sessions.List() }
+
+func (a *App) MaskedConfig() any { return a.prov.Get().Cfg.Masked() }
+
+func (a *App) TestProviders(ctx context.Context) map[string]any {
+	cfg := a.prov.Get().Cfg
+	res := map[string]any{}
+
+	test := func(name string, fn func() error) {
+		start := time.Now()
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_ = cctx
+		err := fn()
+		entry := map[string]any{"ok": err == nil, "latency_ms": float64(time.Since(start).Microseconds()) / 1000}
+		if err != nil {
+			entry["error"] = err.Error()
+		}
+		res[name] = entry
+	}
+
+	test("llm", func() error {
+		ch, err := llm.New(cfg.LLM)
+		if err != nil {
+			return err
+		}
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_, err = ch.Stream(cctx, []llm.Message{{Role: "user", Content: "ping"}}, nil)
+		return err
+	})
+	test("tts", func() error {
+		syn, err := tts.New(cfg.TTS)
+		if err != nil {
+			return err
+		}
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		r, err := syn.Synthesize(cctx, "ping")
+		if err != nil {
+			return err
+		}
+		if len(r.PCM) == 0 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	test("asr", func() error {
+		rec, err := asr.New(cfg.ASR)
+		if err != nil {
+			return err
+		}
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_, err = rec.Transcribe(cctx, make([]int16, 8000), 16000)
+		return err
+	})
+	return res
+}

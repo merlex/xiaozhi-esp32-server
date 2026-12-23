@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xiaozhi-go admin</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#0f1419;color:#e6e6e6}
+  header{padding:14px 20px;background:#161c24;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  h1{font-size:18px;margin:0 12px 0 0}
+  input[type=password]{padding:6px 8px;border-radius:6px;border:1px solid #333;background:#0f1419;color:#e6e6e6;min-width:220px}
+  button{padding:6px 12px;border-radius:6px;border:1px solid #2f81f7;background:#1f6feb;color:#fff;cursor:pointer}
+  button.secondary{background:transparent;color:#9ecbff;border-color:#2f4f6f}
+  main{padding:18px 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
+  .card{background:#161c24;border:1px solid #222c38;border-radius:10px;padding:14px;overflow:auto}
+  .card h2{font-size:14px;margin:0 0 10px;color:#9ecbff;text-transform:uppercase;letter-spacing:.04em}
+  pre{font-size:12px;margin:0;white-space:pre-wrap;word-break:break-word}
+  .err{color:#ff7b72;font-size:13px;margin-left:10px}
+  .ok{color:#7ee787}
+</style>
+</head>
+<body>
+<header>
+  <h1>xiaozhi-go</h1>
+  <input id="token" type="password" placeholder="admin token" autocomplete="off">
+  <button id="connect">Подключить</button>
+  <button id="refresh" class="secondary">Обновить</button>
+  <button id="reload" class="secondary">Reload config</button>
+  <button id="test" class="secondary">Тест провайдеров</button>
+  <span id="msg" class="err"></span>
+</header>
+<main>
+  <section class="card"><h2>Статус</h2><pre id="status">—</pre></section>
+  <section class="card"><h2>Сессии</h2><pre id="sessions">—</pre></section>
+  <section class="card"><h2>Устройства</h2><pre id="devices">—</pre></section>
+  <section class="card"><h2>Конфиг (секреты скрыты)</h2><pre id="config">—</pre></section>
+  <section class="card"><h2>Провайдеры</h2><pre id="providers">—</pre></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const KEY = 'xiaozhi_admin_token';
+
+function token(){ return sessionStorage.getItem(KEY) || ''; }
+
+async function api(path, method='GET'){
+  const res = await fetch(path, {
+    method,
+    headers: { 'Authorization': 'Bearer ' + token() }
+  });
+  if(!res.ok){
+    let body = '';
+    try { body = await res.text(); } catch(e){}
+    throw new Error(res.status + ' ' + body);
+  }
+  return res.json();
+}
+
+async function load(){
+  if(!token()){ $('msg').textContent = 'Введите токен'; return; }
+  $('msg').textContent = '';
+  try{
+    const [s, se, d, c] = await Promise.all([
+      api('/admin/api/status'), api('/admin/api/sessions'),
+      api('/admin/api/devices'), api('/admin/api/config')
+    ]);
+    $('status').textContent = JSON.stringify(s, null, 2);
+    $('sessions').textContent = JSON.stringify(se, null, 2);
+    $('devices').textContent = JSON.stringify(d, null, 2);
+    $('config').textContent = JSON.stringify(c, null, 2);
+  }catch(e){ $('msg').textContent = String(e); }
+}
+
+$('connect').onclick = () => {
+  sessionStorage.setItem(KEY, $('token').value.trim());
+  load();
+};
+$('refresh').onclick = load;
+$('reload').onclick = async () => {
+  try{
+    const r = await api('/admin/api/reload', 'POST');
+    $('msg').textContent = r.ok ? 'Конфиг перечитан' : 'Ошибка reload';
+    $('msg').className = r.ok ? 'ok' : 'err';
+    load();
+  }catch(e){ $('msg').className='err'; $('msg').textContent = String(e); }
+};
+$('test').onclick = async () => {
+  $('providers').textContent = 'Проверяю...';
+  try{
+    const r = await api('/admin/api/providers/test', 'POST');
+    $('providers').textContent = JSON.stringify(r, null, 2);
+  }catch(e){ $('providers').textContent = String(e); }
+};
+load();
+</script>
+</body>
+</html>
