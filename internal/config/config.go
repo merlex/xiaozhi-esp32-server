@@ -301,7 +301,10 @@ func applyEnv(c *Config) {
 		}
 	}
 	set(&c.Server.Auth.Secret, "XIAOZHI_SERVER_AUTH_SECRET")
+	set(&c.ASR.OpenAIHTTP.BaseURL, "XIAOZHI_ASR_BASE_URL")
 	set(&c.ASR.OpenAIHTTP.APIKey, "XIAOZHI_ASR_API_KEY")
+	set(&c.ASR.OpenAIHTTP.Model, "XIAOZHI_ASR_MODEL")
+	set(&c.ASR.OpenAIHTTP.Language, "XIAOZHI_ASR_LANGUAGE")
 	set(&c.LLM.OpenAI.APIKey, "XIAOZHI_LLM_API_KEY")
 	set(&c.TTS.OpenAI.APIKey, "XIAOZHI_TTS_API_KEY")
 	set(&c.MQTTUDP.SignatureKey, "XIAOZHI_MQTT_SIGNATURE_KEY")

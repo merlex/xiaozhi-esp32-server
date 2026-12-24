@@ -133,11 +133,19 @@ func flatten(v any, prefix string) []string {
 func TestEnvOverrides(t *testing.T) {
 	t.Setenv("XIAOZHI_ADMIN_TOKEN", "env-token")
 	t.Setenv("XIAOZHI_LLM_API_KEY", "env-llm")
+	t.Setenv("XIAOZHI_ASR_BASE_URL", "http://whisper:8000/v1")
+	t.Setenv("XIAOZHI_ASR_MODEL", "Systran/faster-whisper-small")
+	t.Setenv("XIAOZHI_ASR_LANGUAGE", "en")
 	cfg, err := Load(writeTemp(t, "admin:\n  enabled: true\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Admin.Token != "env-token" || cfg.LLM.OpenAI.APIKey != "env-llm" {
 		t.Fatalf("env override failed: %q %q", cfg.Admin.Token, cfg.LLM.OpenAI.APIKey)
+	}
+	if cfg.ASR.OpenAIHTTP.BaseURL != "http://whisper:8000/v1" ||
+		cfg.ASR.OpenAIHTTP.Model != "Systran/faster-whisper-small" ||
+		cfg.ASR.OpenAIHTTP.Language != "en" {
+		t.Fatalf("asr env override failed: %+v", cfg.ASR.OpenAIHTTP)
 	}
 }

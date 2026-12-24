@@ -119,16 +119,18 @@ sudo cp deploy/xiaozhi-go.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now xiaozhi-go
 ```
 
-Docker Compose (рекомендуется):
+Docker Compose (рекомендуется — запускает `xiaozhi-go` вместе с локальным OpenAI-совместимым Whisper-сервером):
 
 ```bash
 cp configs/config.example.yaml configs/config.yaml
-cp .env.example .env   # опционально: порты и секреты XIAOZHI_*
+cp .env.example .env   # опционально: порты, модель Whisper и секреты XIAOZHI_*
 make docker-up         # или: docker compose up -d --build
-make docker-logs       # логи контейнера
+make docker-logs       # логи контейнеров
 make docker-ps         # статус и healthcheck
 make docker-down       # остановка
 ```
+
+По умолчанию Compose поднимает `whisper` (`ghcr.io/speaches-ai/speaches:latest-cpu`) на `127.0.0.1:8001` (`http://whisper:8000/v1` внутри сети Compose) с сохранением весов модели в volume `whisper-cache` и автоматически перенаправляет ASR в `xiaozhi-go` на него. Модель меняется через `XIAOZHI_WHISPER_MODEL` (по умолчанию `Systran/faster-whisper-small`), язык можно зафиксировать через `XIAOZHI_ASR_LANGUAGE` (например, `ru`). Чтобы использовать внешний ASR из `configs/config.yaml`, задайте пустые `XIAOZHI_ASR_BASE_URL=` и `XIAOZHI_ASR_MODEL=` в `.env`.
 
 Docker напрямую:
 

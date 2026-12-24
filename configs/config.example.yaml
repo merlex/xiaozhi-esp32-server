@@ -1,8 +1,9 @@
 # xiaozhi-go example configuration.
 # Copy to configs/config.yaml (or pass -config) and adjust.
-# Secrets can also be provided via env:
+# Secrets and ASR overrides can also be provided via env:
 #   XIAOZHI_SERVER_AUTH_SECRET, XIAOZHI_ASR_API_KEY, XIAOZHI_LLM_API_KEY,
-#   XIAOZHI_TTS_API_KEY, XIAOZHI_MQTT_SIGNATURE_KEY, XIAOZHI_ADMIN_TOKEN
+#   XIAOZHI_TTS_API_KEY, XIAOZHI_MQTT_SIGNATURE_KEY, XIAOZHI_ADMIN_TOKEN,
+#   XIAOZHI_ASR_BASE_URL, XIAOZHI_ASR_MODEL, XIAOZHI_ASR_LANGUAGE
 
 server:
   http_listen: "0.0.0.0:8003"   # OTA + healthz + admin
@@ -47,6 +48,7 @@ vad:
 asr:
   provider: "openai_http"        # openai_http | funasr_ws
   openai_http:                   # OpenAI-compatible POST {base_url}/audio/transcriptions
+    # In Docker Compose, env overrides default to http://whisper:8000/v1 and Systran/faster-whisper-small.
     base_url: "https://api.openai.com/v1"
     api_key: ""
     model: "whisper-1"

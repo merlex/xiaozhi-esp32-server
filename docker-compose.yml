@@ -1,4 +1,41 @@
 services:
+  whisper:
+    image: ${XIAOZHI_WHISPER_IMAGE:-ghcr.io/speaches-ai/speaches:latest-cpu}
+    container_name: xiaozhi-whisper
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${XIAOZHI_WHISPER_PORT:-8001}:8000"
+    environment:
+      LOG_LEVEL: ${XIAOZHI_WHISPER_LOG_LEVEL:-info}
+      WHISPER__INFERENCE_DEVICE: ${XIAOZHI_WHISPER_DEVICE:-cpu}
+      WHISPER__COMPUTE_TYPE: ${XIAOZHI_WHISPER_COMPUTE_TYPE:-int8}
+      WHISPER__TTL: ${XIAOZHI_WHISPER_TTL:--1}
+      ENABLE_UI: "false"
+      XIAOZHI_WHISPER_MODEL: ${XIAOZHI_WHISPER_MODEL:-Systran/faster-whisper-small}
+    command:
+      - sh
+      - -eu
+      - -c
+      - |
+        python3 - <<'PY'
+        import os
+        from speaches.executors.whisper.utils import model_registry
+
+        model = os.environ.get("XIAOZHI_WHISPER_MODEL", "").strip()
+        if model and not any(m.id == model for m in model_registry.list_local_models()):
+            print(f"Downloading Whisper model: {model}", flush=True)
+            model_registry.download_model_files_if_not_exist(model)
+        PY
+        exec uvicorn --factory speaches.main:create_app
+    volumes:
+      - whisper-cache:/home/ubuntu/.cache/huggingface/hub
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
   xiaozhi-go:
     build:
       context: .
@@ -6,6 +43,9 @@ services:
     image: ${XIAOZHI_IMAGE:-xiaozhi-go:latest}
     container_name: xiaozhi-go
     restart: unless-stopped
+    depends_on:
+      whisper:
+        condition: service_healthy
     ports:
       - "${XIAOZHI_HTTP_PORT:-8003}:8003"
       - "${XIAOZHI_WS_PORT:-8000}:8000"
@@ -13,6 +53,9 @@ services:
       - "${XIAOZHI_UDP_PORT:-8884}:8884/udp"
     environment:
       XIAOZHI_SERVER_AUTH_SECRET: ${XIAOZHI_SERVER_AUTH_SECRET:-}
+      XIAOZHI_ASR_BASE_URL: ${XIAOZHI_ASR_BASE_URL-http://whisper:8000/v1}
+      XIAOZHI_ASR_MODEL: ${XIAOZHI_ASR_MODEL-${XIAOZHI_WHISPER_MODEL:-Systran/faster-whisper-small}}
+      XIAOZHI_ASR_LANGUAGE: ${XIAOZHI_ASR_LANGUAGE:-}
       XIAOZHI_ASR_API_KEY: ${XIAOZHI_ASR_API_KEY:-}
       XIAOZHI_LLM_API_KEY: ${XIAOZHI_LLM_API_KEY:-}
       XIAOZHI_TTS_API_KEY: ${XIAOZHI_TTS_API_KEY:-}
@@ -37,3 +80,4 @@ services:
 
 volumes:
   xiaozhi-data: {}
+  whisper-cache: {}
