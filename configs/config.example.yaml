@@ -67,6 +67,7 @@ llm:
     model: "gpt-4o-mini"
     temperature: 0.7
     max_tokens: 512
+    reasoning_effort: ""           # optional: none | minimal | low | medium | high ("none" disables thinking, e.g. for qwen/qwen3.7-flash)
     timeout: "60s"
     extra_headers: {}
 

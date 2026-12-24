@@ -136,13 +136,14 @@ type LLMConfig struct {
 }
 
 type OpenAIConfig struct {
-	BaseURL      string            `yaml:"base_url"`
-	APIKey       string            `yaml:"api_key"`
-	Model        string            `yaml:"model"`
-	Temperature  float64           `yaml:"temperature"`
-	MaxTokens    int               `yaml:"max_tokens"`
-	Timeout      Duration          `yaml:"timeout"`
-	ExtraHeaders map[string]string `yaml:"extra_headers"`
+	BaseURL         string            `yaml:"base_url"`
+	APIKey          string            `yaml:"api_key"`
+	Model           string            `yaml:"model"`
+	Temperature     float64           `yaml:"temperature"`
+	MaxTokens       int               `yaml:"max_tokens"`
+	ReasoningEffort string            `yaml:"reasoning_effort"` // "", none, minimal, low, medium, high
+	Timeout         Duration          `yaml:"timeout"`
+	ExtraHeaders    map[string]string `yaml:"extra_headers"`
 }
 
 type TTSConfig struct {
@@ -357,6 +358,12 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.LLM.OpenAI.BaseURL) == "" || strings.TrimSpace(c.LLM.OpenAI.Model) == "" {
 		return fmt.Errorf("llm.openai.base_url and model are required")
+	}
+	c.LLM.OpenAI.ReasoningEffort = strings.ToLower(strings.TrimSpace(c.LLM.OpenAI.ReasoningEffort))
+	switch c.LLM.OpenAI.ReasoningEffort {
+	case "", "none", "minimal", "low", "medium", "high":
+	default:
+		return fmt.Errorf("llm.openai.reasoning_effort must be one of none, minimal, low, medium, high")
 	}
 	switch c.TTS.Provider {
 	case "edge":

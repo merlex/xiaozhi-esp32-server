@@ -149,3 +149,21 @@ func TestEnvOverrides(t *testing.T) {
 		t.Fatalf("asr env override failed: %+v", cfg.ASR.OpenAIHTTP)
 	}
 }
+
+func TestReasoningEffort(t *testing.T) {
+	cfg, err := Load(writeTemp(t, "llm:\n  openai:\n    reasoning_effort: \" Minimal \"\n"))
+	if err != nil {
+		t.Fatalf("load with reasoning_effort: %v", err)
+	}
+	if cfg.LLM.OpenAI.ReasoningEffort != "minimal" {
+		t.Fatalf("reasoning_effort = %q, want minimal", cfg.LLM.OpenAI.ReasoningEffort)
+	}
+	for _, v := range []string{"none", "low", "medium", "high"} {
+		if _, err := Load(writeTemp(t, "llm:\n  openai:\n    reasoning_effort: "+v+"\n")); err != nil {
+			t.Fatalf("reasoning_effort %q rejected: %v", v, err)
+		}
+	}
+	if _, err := Load(writeTemp(t, "llm:\n  openai:\n    reasoning_effort: extreme\n")); err == nil || !strings.Contains(err.Error(), "reasoning_effort") {
+		t.Fatalf("expected reasoning_effort validation error, got %v", err)
+	}
+}

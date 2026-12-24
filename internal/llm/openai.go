@@ -36,24 +36,26 @@ func New(cfg config.LLMConfig) (Chatter, error) {
 		timeout = 60 * time.Second
 	}
 	return &openAI{
-		baseURL:      strings.TrimRight(c.BaseURL, "/"),
-		apiKey:       c.APIKey,
-		model:        c.Model,
-		temperature:  c.Temperature,
-		maxTokens:    c.MaxTokens,
-		extraHeaders: c.ExtraHeaders,
-		client:       &http.Client{Timeout: timeout},
+		baseURL:         strings.TrimRight(c.BaseURL, "/"),
+		apiKey:          c.APIKey,
+		model:           c.Model,
+		temperature:     c.Temperature,
+		maxTokens:       c.MaxTokens,
+		reasoningEffort: strings.ToLower(strings.TrimSpace(c.ReasoningEffort)),
+		extraHeaders:    c.ExtraHeaders,
+		client:          &http.Client{Timeout: timeout},
 	}, nil
 }
 
 type openAI struct {
-	baseURL      string
-	apiKey       string
-	model        string
-	temperature  float64
-	maxTokens    int
-	extraHeaders map[string]string
-	client       *http.Client
+	baseURL         string
+	apiKey          string
+	model           string
+	temperature     float64
+	maxTokens       int
+	reasoningEffort string
+	extraHeaders    map[string]string
+	client          *http.Client
 }
 
 func (p *openAI) Stream(ctx context.Context, messages []Message, onDelta func(string)) (string, error) {
@@ -67,6 +69,9 @@ func (p *openAI) Stream(ctx context.Context, messages []Message, onDelta func(st
 	}
 	if p.maxTokens > 0 {
 		body["max_tokens"] = p.maxTokens
+	}
+	if p.reasoningEffort != "" {
+		body["reasoning_effort"] = p.reasoningEffort
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {

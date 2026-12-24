@@ -15,11 +15,13 @@ import (
 func TestOpenAIStream(t *testing.T) {
 	var gotPath, gotAuth, gotModel string
 	var gotStream bool
+	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotBody = body
 		gotModel, _ = body["model"].(string)
 		gotStream, _ = body["stream"].(bool)
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -46,6 +48,33 @@ func TestOpenAIStream(t *testing.T) {
 	}
 	if gotPath != "/chat/completions" || gotAuth != "Bearer k" || gotModel != "m1" || !gotStream {
 		t.Fatalf("path=%q auth=%q model=%q stream=%v", gotPath, gotAuth, gotModel, gotStream)
+	}
+	if _, ok := gotBody["reasoning_effort"]; ok {
+		t.Fatalf("reasoning_effort must be omitted when empty: %v", gotBody["reasoning_effort"])
+	}
+}
+
+func TestOpenAIStreamReasoningEffort(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	ch, err := New(config.LLMConfig{Provider: "openai", OpenAI: config.OpenAIConfig{
+		BaseURL: srv.URL, Model: "qwen/qwen3.7-flash", ReasoningEffort: " Minimal ",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := ch.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil)
+	if err != nil || full != "ok" {
+		t.Fatalf("stream: full=%q err=%v", full, err)
+	}
+	if gotBody["reasoning_effort"] != "minimal" {
+		t.Fatalf("reasoning_effort = %v, want minimal (body %v)", gotBody["reasoning_effort"], gotBody)
 	}
 }
 
