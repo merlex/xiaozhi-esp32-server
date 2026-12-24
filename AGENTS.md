@@ -30,6 +30,11 @@ before searching or reading code directly. Otherwise skip CodeGraph.
 - For config changes, update `internal/config`, its tests and
   `configs/config.example.yaml` together. Mask new secrets in admin output.
   Existing sessions keep their configuration snapshot after reload.
+- Keep documentation in sync with behavior. When adding or changing a feature,
+  public contract, configuration option, protocol message, or deployment step,
+  update the affected docs in the same change: `README.md`, `README.ru.md`,
+  `docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/benchmarks.md`, and
+  `configs/config.example.yaml`.
 
 ## Run and verify
 
