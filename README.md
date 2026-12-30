@@ -70,7 +70,12 @@ tts:
   provider: edge                               # free, online; or openai
   edge:
     voice: "en-US-JennyNeural"                 # or ru-RU-SvetlanaNeural, zh-CN-XiaoxiaoNeural, etc.
+    max_concurrency: 2                         # max parallel Edge TTS websocket connections (process-wide)
+    max_retries: 2                             # retries per sentence on transient Edge failures
+    retry_backoff: "500ms"                     # initial retry delay (doubles on each retry)
 ```
+
+EdgeTTS is the free online provider. Because it is shared and rate-limited, the server limits concurrent Edge TTS WebSocket connections process-wide (`tts.edge.max_concurrency`, default `2`) and retries transient failures (`websocket: bad handshake`, `no audio received`, timeouts, 429/5xx) up to `tts.edge.max_retries` times (default `2`) with exponential backoff starting at `tts.edge.retry_backoff` (default `500ms`). A semaphore slot is held only for one sentence synthesis, and waiting respects the turn context, so an aborted reply stops waiting immediately. With 1–5 devices, simultaneous replies queue for roughly 1–2 s at most.
 
 See [`configs/config.example.yaml`](configs/config.example.yaml) for the full list of annotated options.
 
@@ -204,7 +209,7 @@ tests/load/              load test / benchmarks (Q9)
 - MQTT+UDP audio is encrypted with AES-128-CTR without authentication (matching the upstream gateway); probe v2 uses HMAC-SHA256.
 - MVP has no server-side AEC: with ASR barge-in enabled, TTS echo recognized as speech may interrupt playback — use `chat.barge_in: none`, `manual` mode, or wait for Phase 2.
 - External ASR/LLM/TTS APIs are used at your own discretion; API keys are never logged and are masked in the admin UI.
-- EdgeTTS is implemented via `github.com/difyz9/edge-tts-go`; automated tests only cover the OpenAI-compatible TTS provider (EdgeTTS requires network access).
+- EdgeTTS is implemented via `github.com/difyz9/edge-tts-go`; automated tests cover its retry/semaphore logic with a fake stream, while the live Edge service itself requires network access.
 
 ## License and Acknowledgments
 

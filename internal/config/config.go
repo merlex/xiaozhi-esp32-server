@@ -153,12 +153,15 @@ type TTSConfig struct {
 }
 
 type EdgeTTSConfig struct {
-	Voice          string `yaml:"voice"`
-	Rate           string `yaml:"rate"`
-	Volume         string `yaml:"volume"`
-	Pitch          string `yaml:"pitch"`
-	ConnectTimeout int    `yaml:"connect_timeout"`
-	ReceiveTimeout int    `yaml:"receive_timeout"`
+	Voice          string   `yaml:"voice"`
+	Rate           string   `yaml:"rate"`
+	Volume         string   `yaml:"volume"`
+	Pitch          string   `yaml:"pitch"`
+	ConnectTimeout int      `yaml:"connect_timeout"`
+	ReceiveTimeout int      `yaml:"receive_timeout"`
+	MaxConcurrency int      `yaml:"max_concurrency"` // max concurrent Edge TTS websocket connections (process-wide)
+	MaxRetries     int      `yaml:"max_retries"`     // retries per sentence on transient failures
+	RetryBackoff   Duration `yaml:"retry_backoff"`   // initial retry delay, doubles on each retry
 }
 
 type OpenAITTSConfig struct {
@@ -255,6 +258,9 @@ func Default() *Config {
 				Pitch:          "+0Hz",
 				ConnectTimeout: 10,
 				ReceiveTimeout: 60,
+				MaxConcurrency: 2,
+				MaxRetries:     2,
+				RetryBackoff:   Duration(500 * time.Millisecond),
 			},
 			OpenAI: OpenAITTSConfig{
 				BaseURL:        "https://api.openai.com/v1",
@@ -369,6 +375,15 @@ func (c *Config) Validate() error {
 	case "edge":
 		if strings.TrimSpace(c.TTS.Edge.Voice) == "" {
 			return fmt.Errorf("tts.edge.voice is required")
+		}
+		if c.TTS.Edge.MaxConcurrency < 1 {
+			return fmt.Errorf("tts.edge.max_concurrency must be >= 1")
+		}
+		if c.TTS.Edge.MaxRetries < 0 {
+			return fmt.Errorf("tts.edge.max_retries must be >= 0")
+		}
+		if c.TTS.Edge.RetryBackoff.D() < 0 {
+			return fmt.Errorf("tts.edge.retry_backoff must be non-negative")
 		}
 	case "openai":
 		if strings.TrimSpace(c.TTS.OpenAI.BaseURL) == "" || strings.TrimSpace(c.TTS.OpenAI.Model) == "" || strings.TrimSpace(c.TTS.OpenAI.Voice) == "" {

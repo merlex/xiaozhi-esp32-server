@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,7 +33,29 @@ func New(cfg config.TTSConfig) (Synthesizer, error) {
 	switch cfg.Provider {
 	case "edge":
 		e := cfg.Edge
-		return &edgeTTS{voice: e.Voice, rate: e.Rate, volume: e.Volume, pitch: e.Pitch, connectTimeout: e.ConnectTimeout, receiveTimeout: e.ReceiveTimeout}, nil
+		maxConc := e.MaxConcurrency
+		if maxConc < 1 {
+			maxConc = 1
+		}
+		maxRetries := e.MaxRetries
+		if maxRetries < 0 {
+			maxRetries = 0
+		}
+		backoff := e.RetryBackoff.D()
+		if backoff < 0 {
+			backoff = 0
+		}
+		return &edgeTTS{
+			voice:          e.Voice,
+			rate:           e.Rate,
+			volume:         e.Volume,
+			pitch:          e.Pitch,
+			connectTimeout: e.ConnectTimeout,
+			receiveTimeout: e.ReceiveTimeout,
+			sem:            make(chan struct{}, maxConc),
+			maxRetries:     maxRetries,
+			retryBackoff:   backoff,
+		}, nil
 	case "openai":
 		o := cfg.OpenAI
 		timeout := o.Timeout.D()
@@ -63,13 +86,69 @@ type edgeTTS struct {
 	pitch          string
 	connectTimeout int
 	receiveTimeout int
+
+	sem          chan struct{} // process-wide concurrency limit for Edge websocket connections
+	maxRetries   int
+	retryBackoff time.Duration
+	streamFn     func(ctx context.Context, text string) (Result, error) // test hook; nil uses the real Edge client
 }
 
+// Synthesize converts a sentence to PCM, retrying transient Edge failures with
+// exponential backoff. Each attempt acquires a semaphore slot only for the
+// duration of one Edge websocket synthesis and releases it immediately after.
 func (p *edgeTTS) Synthesize(ctx context.Context, text string) (Result, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return Result{}, nil
 	}
+	attempts := p.maxRetries + 1
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 && p.retryBackoff > 0 {
+			delay := p.retryBackoff * time.Duration(1<<(attempt-1))
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return Result{}, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		res, err := p.synthesizeOnce(ctx, text)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return Result{}, ctx.Err()
+		}
+		if !isRetryableEdgeError(err) {
+			return Result{}, err
+		}
+	}
+	return Result{}, lastErr
+}
+
+// synthesizeOnce acquires a semaphore slot and performs a single Edge synthesis.
+func (p *edgeTTS) synthesizeOnce(ctx context.Context, text string) (Result, error) {
+	if p.sem != nil {
+		select {
+		case p.sem <- struct{}{}:
+			defer func() { <-p.sem }()
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		}
+	}
+	if p.streamFn != nil {
+		return p.streamFn(ctx, text)
+	}
+	return p.streamEdge(ctx, text)
+}
+
+func (p *edgeTTS) streamEdge(ctx context.Context, text string) (Result, error) {
 	comm, err := communicate.NewCommunicate(text, p.voice, p.rate, p.volume, p.pitch, "", p.connectTimeout, p.receiveTimeout)
 	if err != nil {
 		return Result{}, fmt.Errorf("edge tts init: %w", err)
@@ -106,6 +185,39 @@ func (p *edgeTTS) Synthesize(ctx context.Context, text string) (Result, error) {
 		return Result{}, fmt.Errorf("edge tts mp3 decode: %w", err)
 	}
 	return Result{PCM: pcm, SampleRate: sr}, nil
+}
+
+// isRetryableEdgeError reports whether an Edge TTS error is likely transient
+// (handshake rejection/rate limit, empty audio, timeout, connection reset).
+func isRetryableEdgeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{
+		"bad handshake",
+		"no audio received",
+		"skew adjustment",
+		"timeout",
+		"temporary",
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"eof",
+		"too many requests",
+		"service unavailable",
+		"bad gateway",
+		"429",
+		"503",
+	} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }
 
 type openAITTS struct {

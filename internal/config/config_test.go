@@ -43,6 +43,9 @@ chat:
 	if !cfg.MQTTUDP.UDPProbe.Enabled {
 		t.Fatalf("default udp_probe.enabled must be true")
 	}
+	if cfg.TTS.Edge.MaxConcurrency != 2 || cfg.TTS.Edge.MaxRetries != 2 || cfg.TTS.Edge.RetryBackoff.D() != 500*time.Millisecond {
+		t.Fatalf("unexpected edge tts defaults: %+v", cfg.TTS.Edge)
+	}
 	if cfg.AdminEnabled() {
 		t.Fatalf("admin must be disabled by default")
 	}
@@ -61,6 +64,9 @@ func TestValidateErrors(t *testing.T) {
 		{"llm_url", "llm:\n  openai:\n    base_url: \"\"\n", "llm.openai"},
 		{"tts_voice", "tts:\n  edge:\n    voice: \"\"\n", "tts.edge.voice"},
 		{"tts_format", "tts:\n  provider: openai\n  openai:\n    response_format: opus\n", "response_format"},
+		{"edge_concurrency", "tts:\n  edge:\n    max_concurrency: 0\n", "max_concurrency"},
+		{"edge_retries", "tts:\n  edge:\n    max_retries: -1\n", "max_retries"},
+		{"edge_backoff", "tts:\n  edge:\n    retry_backoff: \"-1s\"\n", "retry_backoff"},
 		{"bad_duration", "chat:\n  idle_timeout: \"soon\"\n", "invalid duration"},
 		{"mqtt_port", "mqttudp:\n  enabled: true\n  mqtt_listen: \"bad-addr\"\n", "mqtt_listen"},
 	}
@@ -165,5 +171,22 @@ func TestReasoningEffort(t *testing.T) {
 	}
 	if _, err := Load(writeTemp(t, "llm:\n  openai:\n    reasoning_effort: extreme\n")); err == nil || !strings.Contains(err.Error(), "reasoning_effort") {
 		t.Fatalf("expected reasoning_effort validation error, got %v", err)
+	}
+}
+
+func TestEdgeDefaultsWithPartialSection(t *testing.T) {
+	cfg, err := Load(writeTemp(t, "tts:\n  edge:\n    voice: ru-RU-SvetlanaNeural\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TTS.Edge.MaxConcurrency != 2 || cfg.TTS.Edge.MaxRetries != 2 || cfg.TTS.Edge.RetryBackoff.D() != 500*time.Millisecond {
+		t.Fatalf("edge defaults lost with partial section: %+v", cfg.TTS.Edge)
+	}
+	cfg2, err := Load(writeTemp(t, "tts:\n  edge:\n    max_concurrency: 3\n    max_retries: 0\n    retry_backoff: \"1s\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.TTS.Edge.MaxConcurrency != 3 || cfg2.TTS.Edge.MaxRetries != 0 || cfg2.TTS.Edge.RetryBackoff.D() != time.Second {
+		t.Fatalf("edge overrides not applied: %+v", cfg2.TTS.Edge)
 	}
 }

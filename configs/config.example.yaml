@@ -80,6 +80,9 @@ tts:
     pitch: "+0Hz"
     connect_timeout: 10
     receive_timeout: 60
+    max_concurrency: 2           # max concurrent Edge TTS websocket connections across all sessions
+    max_retries: 2               # retries per sentence on transient Edge failures (bad handshake / no audio)
+    retry_backoff: "500ms"       # initial retry delay; doubles on each retry
   openai:                        # OpenAI-compatible POST {base_url}/audio/speech, response_format: pcm
     base_url: "https://api.openai.com/v1"
     api_key: ""
