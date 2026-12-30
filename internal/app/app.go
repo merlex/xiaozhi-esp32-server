@@ -179,7 +179,7 @@ func (a *App) TestProviders(ctx context.Context) map[string]any {
 		return err
 	})
 	test("tts", func() error {
-		syn, err := tts.New(cfg.TTS)
+		syn, err := tts.New(cfg.TTS, tts.WithMetrics(a.metrics))
 		if err != nil {
 			return err
 		}

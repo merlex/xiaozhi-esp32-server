@@ -68,6 +68,7 @@ asr:
     model: "whisper-1"
 tts:
   provider: edge                               # free, online; or openai
+  fallback_provider: ""                        # optional: "openai" to fall back when Edge fails
   edge:
     voice: "en-US-JennyNeural"                 # or ru-RU-SvetlanaNeural, zh-CN-XiaoxiaoNeural, etc.
     max_concurrency: 2                         # max parallel Edge TTS websocket connections (process-wide)
@@ -76,6 +77,8 @@ tts:
 ```
 
 EdgeTTS is the free online provider. Because it is shared and rate-limited, the server limits concurrent Edge TTS WebSocket connections process-wide (`tts.edge.max_concurrency`, default `2`) and retries transient failures (`websocket: bad handshake`, `no audio received`, timeouts, 429/5xx) up to `tts.edge.max_retries` times (default `2`) with exponential backoff starting at `tts.edge.retry_backoff` (default `500ms`). A semaphore slot is held only for one sentence synthesis, and waiting respects the turn context, so an aborted reply stops waiting immediately. With 1–5 devices, simultaneous replies queue for roughly 1–2 s at most.
+
+Set `tts.fallback_provider: openai` (with the `tts.openai` section configured) to fall back to an OpenAI-compatible TTS (`/audio/speech`) when Edge still fails after its retries; the fallback synthesizes the same sentence, and if it also fails the sentence is skipped with a warning. Queue waiting time and fallback calls are exposed in `/admin/api/status` as stage metrics `edge_tts_semaphore_wait` and `tts_fallback`.
 
 See [`configs/config.example.yaml`](configs/config.example.yaml) for the full list of annotated options.
 

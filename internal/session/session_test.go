@@ -105,6 +105,14 @@ func (o *fakeOutput) countJSON(pred func(map[string]any) bool) int {
 	return n
 }
 
+func (o *fakeOutput) snapshotJSON() []map[string]any {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]map[string]any, len(o.allJSON))
+	copy(out, o.allJSON)
+	return out
+}
+
 func waitFor(t *testing.T, ch <-chan map[string]any, what string, pred func(map[string]any) bool) map[string]any {
 	t.Helper()
 	deadline := time.After(3 * time.Second)
@@ -434,6 +442,28 @@ func TestPipelineOpusHappyPath(t *testing.T) {
 	}
 	if n := env.out.countJSON(func(m map[string]any) bool { return m["type"] == "tts" && m["state"] == "sentence_start" }); n != 2 {
 		t.Fatalf("sentence_start count = %d, want 2", n)
+	}
+	// Firmware requires tts "start" after stt and before the first sentence/audio.
+	if n := env.out.countJSON(func(m map[string]any) bool {
+		return m["type"] == "tts" && m["state"] == "start" && m["session_id"] == "sess1"
+	}); n != 1 {
+		t.Fatalf("tts start count = %d, want 1", n)
+	}
+	outMsgs := env.out.snapshotJSON()
+	sttIdx, startIdx, firstSentenceIdx := -1, -1, -1
+	for i, m := range outMsgs {
+		if m["type"] == "stt" && sttIdx == -1 {
+			sttIdx = i
+		}
+		if m["type"] == "tts" && m["state"] == "start" && startIdx == -1 {
+			startIdx = i
+		}
+		if m["type"] == "tts" && m["state"] == "sentence_start" && firstSentenceIdx == -1 {
+			firstSentenceIdx = i
+		}
+	}
+	if sttIdx == -1 || startIdx == -1 || firstSentenceIdx == -1 || !(sttIdx < startIdx && startIdx < firstSentenceIdx) {
+		t.Fatalf("expected order stt < tts start < sentence_start, got indexes stt=%d start=%d sentence=%d", sttIdx, startIdx, firstSentenceIdx)
 	}
 	if env.asr.callCount() != 1 || env.llm.callCount() != 1 || env.tts.callCount() != 2 {
 		t.Fatalf("calls asr=%d llm=%d tts=%d", env.asr.callCount(), env.llm.callCount(), env.tts.callCount())

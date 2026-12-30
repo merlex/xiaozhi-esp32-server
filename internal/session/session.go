@@ -611,6 +611,10 @@ func (s *Session) startTurn(text string) {
 	}
 	s.setState("thinking")
 	_ = s.sendJSON(protocol.STTMessage{Type: "stt", Text: text, SessionID: s.opts.SessionID})
+	// The xiaozhi-esp32 firmware only accepts TTS audio frames while it is in the
+	// speaking state, which is entered on {"type":"tts","state":"start"}.
+	// Upstream sends it right after the stt message.
+	_ = s.sendJSON(protocol.TTSMessage{Type: "tts", State: "start", SessionID: s.opts.SessionID})
 
 	msgs := s.buildLLMMessages()
 	format := s.wireFormat

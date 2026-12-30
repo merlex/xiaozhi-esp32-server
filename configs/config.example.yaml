@@ -73,6 +73,7 @@ llm:
 
 tts:
   provider: "edge"               # edge | openai
+  fallback_provider: ""          # optional: openai | edge; used when the primary provider fails (e.g. "openai" for edge -> openai fallback)
   edge:                          # free Microsoft Edge TTS (online)
     voice: "zh-CN-XiaoxiaoNeural"
     rate: "+0%"

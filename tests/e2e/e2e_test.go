@@ -327,10 +327,10 @@ func TestE2EMQTTUDPFlow(t *testing.T) {
 		}
 	}
 
-	// MQTT: stt + tts stop.
-	gotSTT, gotStop := false, false
+	// MQTT: stt + tts start + tts stop.
+	gotSTT, gotStart, gotStop := false, false, false
 	deadline = time.After(6 * time.Second)
-	for !(gotSTT && gotStop) {
+	for !(gotSTT && gotStart && gotStop) {
 		select {
 		case msg := <-c.Messages():
 			var obj map[string]any
@@ -338,11 +338,17 @@ func TestE2EMQTTUDPFlow(t *testing.T) {
 			if obj["type"] == "stt" && obj["text"] == "hello e2e" {
 				gotSTT = true
 			}
+			if obj["type"] == "tts" && obj["state"] == "start" {
+				gotStart = true
+			}
 			if obj["type"] == "tts" && obj["state"] == "stop" {
+				if !gotStart {
+					t.Fatal("tts stop received before tts start")
+				}
 				gotStop = true
 			}
 		case <-deadline:
-			t.Fatalf("timeout: gotSTT=%v gotStop=%v", gotSTT, gotStop)
+			t.Fatalf("timeout: gotSTT=%v gotStart=%v gotStop=%v", gotSTT, gotStart, gotStop)
 		}
 	}
 
@@ -448,11 +454,11 @@ func TestE2EWSSStillWorksWithMQTTUDPEnabled(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	gotSTT, gotStop := false, false
-	for !(gotSTT && gotStop) {
+	gotSTT, gotStart, gotStop := false, false, false
+	for !(gotSTT && gotStart && gotStop) {
 		typ, data, err := conn.Read(ctx)
 		if err != nil {
-			t.Fatalf("ws read: %v", err)
+			t.Fatalf("ws read: %v (stt=%v start=%v stop=%v)", err, gotSTT, gotStart, gotStop)
 		}
 		if typ != websocket.MessageText {
 			continue
@@ -462,7 +468,13 @@ func TestE2EWSSStillWorksWithMQTTUDPEnabled(t *testing.T) {
 		if m["type"] == "stt" && m["text"] == "hello ws" {
 			gotSTT = true
 		}
+		if m["type"] == "tts" && m["state"] == "start" {
+			gotStart = true
+		}
 		if m["type"] == "tts" && m["state"] == "stop" {
+			if !gotStart {
+				t.Fatal("tts stop received before tts start")
+			}
 			gotStop = true
 		}
 	}

@@ -33,7 +33,7 @@ cmd/xiaozhi-go ── internal/app
 3. `evASRResult` → `handleUserText`:
    - если активна реплика и `barge_in=asr` и режим != `manual` → `abortCurrent()` затем `startTurn`;
    - иначе при активной реплике — игнор; иначе `startTurn`.
-4. `startTurn`: `nextTurnID++`, `currentTurnID=turnID`, `turnCtx=WithCancel(connCtx)`, запись user-реплики в историю, `stt`, запуск `runTurn` (горутина).
+4. `startTurn`: `nextTurnID++`, `currentTurnID=turnID`, `turnCtx=WithCancel(connCtx)`, запись user-реплики в историю, `stt`, `tts start` (прошивка переходит в состояние speaking и только после этого принимает аудио-кадры), запуск `runTurn` (горутина).
 5. `runTurn`:
    - горутина LLM: `llm.Stream(turnCtx, msgs, onDelta)` → `dialog.Splitter` → предложения в канал (буфер 16);
    - для каждого предложения: `tts.Synthesize` (таймаут) → ресемплинг в 16 кГц → нарезка/паддинг до 960 сэмплов → Opus (`EncodeSILK` WB) или PCM (1920 Б) → `tts sentence_start` → кадры в `outQueue` (буфер 32, backpressure);
@@ -67,7 +67,9 @@ cmd/xiaozhi-go ── internal/app
 - Ожидание слота использует `select` с `ctx.Done()`: при `abort`/barge-in или таймауте реплики ожидающий синтез сразу завершается, не занимая слот.
 - При транзиентных ошибках (`websocket: bad handshake`, `no audio received`, skew/timeout, 429/5xx, reset/EOF) выполняются до `tts.edge.max_retries` повторов (по умолчанию 2) с экспоненциальной паузой `tts.edge.retry_backoff * 2^(attempt-1)` (база 500 мс). Постоянные ошибки (например, неверный голос/SSML) не повторяются.
 - Бюджет времени на все попытки ограничен контекстом реплики (`chat.tts_timeout`, по умолчанию 30 с); при отмене контекста пауза между попытками прерывается.
-- Нагрузка: при 5 одновременных ответах и лимите 2 задержка первого предложения для 3–5-го устройства ≈ 1–2 с; аудио уже синтезированных предложений продолжает проигрываться из `outQueue`, поэтому пауз в речи обычно нет. Fallback-провайдер TTS в MVP не реализован — при исчерпании ретраев предложение пропускается с WARN-логом.
+- Нагрузка: при 5 одновременных ответах и лимите 2 задержка первого предложения для 3–5-го устройства ≈ 1–2 с; аудио уже синтезированных предложений продолжает проигрываться из `outQueue`, поэтому пауз в речи обычно нет.
+- **Fallback:** при `tts.fallback_provider` (например, `openai`) создаётся цепочка `fallbackTTS{primary, fallback}`. Если основной провайдер вернул ошибку после своих ретраев (или пустое аудио) и контекст реплики ещё жив, то же предложение синтезируется запасным провайдером; при успехе используется его результат, при ошибке обоих — WARN-лог и пропуск предложения. Отмена контекста (`abort`/таймаут) fallback не запускает. Пустой текст провайдеров не вызывает.
+- **Метрики:** время ожидания слота Edge пишется в этап `edge_tts_semaphore_wait` (count/avg_ms/max_ms, только для успешно полученных слотов), длительность вызова fallback — в `tts_fallback`. Обе метрики доступны в `GET /admin/api/status` (`stages`).
 
 ## Хранилище
 
@@ -90,7 +92,7 @@ cmd/xiaozhi-go ── internal/app
 
 ## Метрики
 
-`internal/metrics`: `uptime_sec`, `goroutines`, `rss_bytes` (`/proc/self/statm` на Linux, иначе `MemStats.Sys`), heap, `active_sessions`, `total_sessions`, `turns`, `dropped_frames`, `errors`, тайминги по этапам (`asr`, `tts`, `send_audio` и т.п. — count/avg_ms/max_ms).
+`internal/metrics`: `uptime_sec`, `goroutines`, `rss_bytes` (`/proc/self/statm` на Linux, иначе `MemStats.Sys`), heap, `active_sessions`, `total_sessions`, `turns`, `dropped_frames`, `errors`, тайминги по этапам (`asr`, `tts`, `send_audio`, `edge_tts_semaphore_wait`, `tts_fallback` и т.п. — count/avg_ms/max_ms).
 
 ## Тестирование
 

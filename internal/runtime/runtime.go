@@ -38,7 +38,7 @@ func Build(cfg *config.Config, logger *slog.Logger, history *dialog.Store, devic
 	if err != nil {
 		return nil, err
 	}
-	t, err := tts.New(cfg.TTS)
+	t, err := tts.New(cfg.TTS, tts.WithMetrics(m))
 	if err != nil {
 		return nil, err
 	}

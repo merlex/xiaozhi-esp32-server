@@ -67,6 +67,9 @@ func TestValidateErrors(t *testing.T) {
 		{"edge_concurrency", "tts:\n  edge:\n    max_concurrency: 0\n", "max_concurrency"},
 		{"edge_retries", "tts:\n  edge:\n    max_retries: -1\n", "max_retries"},
 		{"edge_backoff", "tts:\n  edge:\n    retry_backoff: \"-1s\"\n", "retry_backoff"},
+		{"tts_fallback_same", "tts:\n  provider: edge\n  fallback_provider: edge\n", "fallback_provider"},
+		{"tts_fallback_unknown", "tts:\n  provider: edge\n  fallback_provider: foo\n", "fallback_provider"},
+		{"tts_fallback_openai_invalid", "tts:\n  provider: edge\n  fallback_provider: openai\n  openai:\n    base_url: \"\"\n", "tts.openai.base_url"},
 		{"bad_duration", "chat:\n  idle_timeout: \"soon\"\n", "invalid duration"},
 		{"mqtt_port", "mqttudp:\n  enabled: true\n  mqtt_listen: \"bad-addr\"\n", "mqtt_listen"},
 	}
@@ -188,5 +191,23 @@ func TestEdgeDefaultsWithPartialSection(t *testing.T) {
 	}
 	if cfg2.TTS.Edge.MaxConcurrency != 3 || cfg2.TTS.Edge.MaxRetries != 0 || cfg2.TTS.Edge.RetryBackoff.D() != time.Second {
 		t.Fatalf("edge overrides not applied: %+v", cfg2.TTS.Edge)
+	}
+}
+
+func TestTTSFallbackProviderConfig(t *testing.T) {
+	cfg, err := Load(writeTemp(t, "tts:\n  provider: edge\n  fallback_provider: \" OpenAI \"\n"))
+	if err != nil {
+		t.Fatalf("valid fallback rejected: %v", err)
+	}
+	if cfg.TTS.FallbackProvider != "openai" {
+		t.Fatalf("fallback_provider = %q, want openai", cfg.TTS.FallbackProvider)
+	}
+	// Defaults keep fallback disabled.
+	cfg2, err := Load(writeTemp(t, "admin:\n  enabled: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.TTS.FallbackProvider != "" {
+		t.Fatalf("default fallback_provider = %q, want empty", cfg2.TTS.FallbackProvider)
 	}
 }

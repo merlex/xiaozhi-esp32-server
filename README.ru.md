@@ -68,6 +68,7 @@ asr:
     model: "whisper-1"
 tts:
   provider: edge                               # бесплатно, онлайн; или openai
+  fallback_provider: ""                        # опционально: "openai" — запасной TTS при сбое Edge
   edge:
     voice: "ru-RU-SvetlanaNeural"
     max_concurrency: 2                         # максимум одновременных Edge TTS WebSocket-соединений (на процесс)
@@ -76,6 +77,8 @@ tts:
 ```
 
 EdgeTTS — бесплатный онлайн-провайдер. Так как сервис общий и ограничивает частоту запросов, сервер ограничивает число одновременных Edge TTS WebSocket-соединений на процесс (`tts.edge.max_concurrency`, по умолчанию `2`) и повторяет временные сбои (`websocket: bad handshake`, `no audio received`, таймауты, 429/5xx) до `tts.edge.max_retries` раз (по умолчанию `2`) с экспоненциальной паузой от `tts.edge.retry_backoff` (по умолчанию `500ms`). Слот семафора занимается только на синтез одного предложения, а ожидание уважает контекст реплики — прерванный ответ сразу перестаёт ждать. При 1–5 устройствах одновременные ответы встают в очередь максимум на ~1–2 с.
+
+Если задать `tts.fallback_provider: openai` (и настроить секцию `tts.openai`), то после исчерпания ретраев Edge то же предложение синтезируется OpenAI-совместимым TTS (`/audio/speech`); если не получится и он — предложение пропускается с предупреждением. Время ожидания слота и вызовы fallback видны в `/admin/api/status` как метрики этапов `edge_tts_semaphore_wait` и `tts_fallback`.
 
 Полный список параметров с комментариями — в [`configs/config.example.yaml`](configs/config.example.yaml).
 

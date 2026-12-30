@@ -147,9 +147,10 @@ type OpenAIConfig struct {
 }
 
 type TTSConfig struct {
-	Provider string          `yaml:"provider"` // edge | openai
-	Edge     EdgeTTSConfig   `yaml:"edge"`
-	OpenAI   OpenAITTSConfig `yaml:"openai"`
+	Provider         string          `yaml:"provider"`          // edge | openai
+	FallbackProvider string          `yaml:"fallback_provider"` // optional: "" | edge | openai
+	Edge             EdgeTTSConfig   `yaml:"edge"`
+	OpenAI           OpenAITTSConfig `yaml:"openai"`
 }
 
 type EdgeTTSConfig struct {
@@ -371,29 +372,44 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("llm.openai.reasoning_effort must be one of none, minimal, low, medium, high")
 	}
-	switch c.TTS.Provider {
-	case "edge":
-		if strings.TrimSpace(c.TTS.Edge.Voice) == "" {
-			return fmt.Errorf("tts.edge.voice is required")
+	validateTTS := func(name, provider string) error {
+		switch provider {
+		case "edge":
+			if strings.TrimSpace(c.TTS.Edge.Voice) == "" {
+				return fmt.Errorf("tts.edge.voice is required")
+			}
+			if c.TTS.Edge.MaxConcurrency < 1 {
+				return fmt.Errorf("tts.edge.max_concurrency must be >= 1")
+			}
+			if c.TTS.Edge.MaxRetries < 0 {
+				return fmt.Errorf("tts.edge.max_retries must be >= 0")
+			}
+			if c.TTS.Edge.RetryBackoff.D() < 0 {
+				return fmt.Errorf("tts.edge.retry_backoff must be non-negative")
+			}
+		case "openai":
+			if strings.TrimSpace(c.TTS.OpenAI.BaseURL) == "" || strings.TrimSpace(c.TTS.OpenAI.Model) == "" || strings.TrimSpace(c.TTS.OpenAI.Voice) == "" {
+				return fmt.Errorf("tts.openai.base_url, model and voice are required")
+			}
+			if c.TTS.OpenAI.ResponseFormat != "" && c.TTS.OpenAI.ResponseFormat != "pcm" {
+				return fmt.Errorf("tts.openai.response_format must be \"pcm\"")
+			}
+		default:
+			return fmt.Errorf("unsupported %s %q", name, provider)
 		}
-		if c.TTS.Edge.MaxConcurrency < 1 {
-			return fmt.Errorf("tts.edge.max_concurrency must be >= 1")
+		return nil
+	}
+	if err := validateTTS("tts.provider", c.TTS.Provider); err != nil {
+		return err
+	}
+	c.TTS.FallbackProvider = strings.ToLower(strings.TrimSpace(c.TTS.FallbackProvider))
+	if fp := c.TTS.FallbackProvider; fp != "" {
+		if fp == c.TTS.Provider {
+			return fmt.Errorf("tts.fallback_provider must differ from tts.provider")
 		}
-		if c.TTS.Edge.MaxRetries < 0 {
-			return fmt.Errorf("tts.edge.max_retries must be >= 0")
+		if err := validateTTS("tts.fallback_provider", fp); err != nil {
+			return err
 		}
-		if c.TTS.Edge.RetryBackoff.D() < 0 {
-			return fmt.Errorf("tts.edge.retry_backoff must be non-negative")
-		}
-	case "openai":
-		if strings.TrimSpace(c.TTS.OpenAI.BaseURL) == "" || strings.TrimSpace(c.TTS.OpenAI.Model) == "" || strings.TrimSpace(c.TTS.OpenAI.Voice) == "" {
-			return fmt.Errorf("tts.openai.base_url, model and voice are required")
-		}
-		if c.TTS.OpenAI.ResponseFormat != "" && c.TTS.OpenAI.ResponseFormat != "pcm" {
-			return fmt.Errorf("tts.openai.response_format must be \"pcm\"")
-		}
-	default:
-		return fmt.Errorf("unsupported tts.provider %q", c.TTS.Provider)
 	}
 	if c.MQTTUDP.Enabled {
 		for name, addr := range map[string]string{"mqttudp.mqtt_listen": c.MQTTUDP.MQTTListen, "mqttudp.udp_listen": c.MQTTUDP.UDPListen} {

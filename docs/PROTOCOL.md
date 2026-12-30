@@ -82,10 +82,13 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 ### Сообщения сервер → устройство
 
 - `{"type":"stt","text":"...","session_id":"..."}`
-- `{"type":"tts","state":"start|sentence_start|stop","session_id":"...","text":"..."}`
+- `{"type":"tts","state":"start","session_id":"..."}`
+- `{"type":"tts","state":"start|sentence_start|stop","session_id":"...","text":"..."}` (сообщение `tts start` отправляется сразу после `stt`, до первого `sentence_start`; прошивка принимает аудио-кадры только после него)
 - `{"type":"pong","timestamp":"YYYY-MM-DD HH:MM:SS"}`
 - `{"type":"error","message":"..."}`
 - бинарные фреймы: `opus` — пакеты SILK WB 16 кГц/60 мс (960 сэмплов), `pcm` — 1920 байт (60 мс s16le 16 кГц). Отправка с темпом 60 мс/кадр (первые 2 кадра — немедленный бурст).
+
+Порядок сообщений при ответе: `stt` → `tts start` (сразу после `stt`, до первого предложения) → для каждого предложения `tts sentence_start` + бинарные аудио-кадры → `tts stop`. Прошивка xiaozhi-esp32 переходит в состояние `speaking` и начинает принимать TTS-аудио только после `{"type":"tts","state":"start"}`; без этого сообщения бинарные кадры игнорируются устройством. При `abort`/barge-in или ошибке провайдера сервер отправляет `tts stop`, даже если `tts start` уже был отправлен.
 
 ### Сообщения устройство → сервер
 

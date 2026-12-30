@@ -15,6 +15,7 @@ import (
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/audio"
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
 )
 
 // Result is synthesized mono PCM16 audio and its sample rate.
@@ -28,9 +29,44 @@ type Synthesizer interface {
 	Synthesize(ctx context.Context, text string) (Result, error)
 }
 
-// New builds the TTS provider selected by config.
-func New(cfg config.TTSConfig) (Synthesizer, error) {
-	switch cfg.Provider {
+// Option configures optional dependencies of the TTS provider chain.
+type Option func(*options)
+
+type options struct {
+	metrics *metrics.Metrics
+}
+
+// WithMetrics attaches process metrics (Edge semaphore wait, fallback usage).
+func WithMetrics(m *metrics.Metrics) Option {
+	return func(o *options) { o.metrics = m }
+}
+
+// New builds the TTS provider selected by config. If tts.fallback_provider is
+// set, the primary provider is wrapped with a fallback tried on failure.
+func New(cfg config.TTSConfig, opts ...Option) (Synthesizer, error) {
+	var o options
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	primary, err := buildProvider(cfg, cfg.Provider, o.metrics)
+	if err != nil {
+		return nil, err
+	}
+	fb := strings.ToLower(strings.TrimSpace(cfg.FallbackProvider))
+	if fb == "" || fb == cfg.Provider {
+		return primary, nil
+	}
+	secondary, err := buildProvider(cfg, fb, o.metrics)
+	if err != nil {
+		return nil, fmt.Errorf("fallback tts (%s): %w", fb, err)
+	}
+	return &fallbackTTS{primary: primary, fallback: secondary, metrics: o.metrics}, nil
+}
+
+func buildProvider(cfg config.TTSConfig, provider string, m *metrics.Metrics) (Synthesizer, error) {
+	switch provider {
 	case "edge":
 		e := cfg.Edge
 		maxConc := e.MaxConcurrency
@@ -55,6 +91,7 @@ func New(cfg config.TTSConfig) (Synthesizer, error) {
 			sem:            make(chan struct{}, maxConc),
 			maxRetries:     maxRetries,
 			retryBackoff:   backoff,
+			metrics:        m,
 		}, nil
 	case "openai":
 		o := cfg.OpenAI
@@ -75,8 +112,45 @@ func New(cfg config.TTSConfig) (Synthesizer, error) {
 			client:  &http.Client{Timeout: timeout},
 		}, nil
 	default:
-		return nil, fmt.Errorf("unsupported tts provider %q", cfg.Provider)
+		return nil, fmt.Errorf("unsupported tts provider %q", provider)
 	}
+}
+
+// fallbackTTS tries the primary provider and falls back to the secondary one
+// when the primary fails (after its own retries) for a non-cancelled request.
+type fallbackTTS struct {
+	primary  Synthesizer
+	fallback Synthesizer
+	metrics  *metrics.Metrics
+}
+
+func (p *fallbackTTS) Synthesize(ctx context.Context, text string) (Result, error) {
+	if strings.TrimSpace(text) == "" {
+		return Result{}, nil
+	}
+	res, err := p.primary.Synthesize(ctx, text)
+	if err == nil && len(res.PCM) > 0 {
+		return res, nil
+	}
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+	primaryErr := err
+	if primaryErr == nil {
+		primaryErr = errors.New("tts: empty audio from primary provider")
+	}
+	start := time.Now()
+	fbRes, fbErr := p.fallback.Synthesize(ctx, text)
+	if p.metrics != nil {
+		p.metrics.Observe("tts_fallback", time.Since(start))
+	}
+	if fbErr == nil && len(fbRes.PCM) > 0 {
+		return fbRes, nil
+	}
+	if fbErr == nil {
+		fbErr = errors.New("tts: empty audio from fallback provider")
+	}
+	return Result{}, fmt.Errorf("primary tts failed: %w; fallback tts failed: %v", primaryErr, fbErr)
 }
 
 type edgeTTS struct {
@@ -90,6 +164,7 @@ type edgeTTS struct {
 	sem          chan struct{} // process-wide concurrency limit for Edge websocket connections
 	maxRetries   int
 	retryBackoff time.Duration
+	metrics      *metrics.Metrics
 	streamFn     func(ctx context.Context, text string) (Result, error) // test hook; nil uses the real Edge client
 }
 
@@ -135,8 +210,12 @@ func (p *edgeTTS) Synthesize(ctx context.Context, text string) (Result, error) {
 // synthesizeOnce acquires a semaphore slot and performs a single Edge synthesis.
 func (p *edgeTTS) synthesizeOnce(ctx context.Context, text string) (Result, error) {
 	if p.sem != nil {
+		waitStart := time.Now()
 		select {
 		case p.sem <- struct{}{}:
+			if p.metrics != nil {
+				p.metrics.Observe("edge_tts_semaphore_wait", time.Since(waitStart))
+			}
 			defer func() { <-p.sem }()
 		case <-ctx.Done():
 			return Result{}, ctx.Err()
