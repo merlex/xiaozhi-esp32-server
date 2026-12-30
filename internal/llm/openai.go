@@ -130,10 +130,24 @@ type sseToolCall struct {
 	} `json:"function"`
 }
 
+const toolActionReminder = "The chat history contains dialogue text, not proof that actions were executed. " +
+	"For the current user request, use the provided functions whenever an external action or fresh data is needed. " +
+	"A text announcement does not execute an action. Return a tool_call before claiming that an action was completed, " +
+	"and base the final reply on the tool result. If required information is missing, ask for it; do not invent arguments. " +
+	"Omit unspecified optional arguments."
+
 func (p *openAI) Stream(ctx context.Context, messages []Message, tools []ToolDef, onDelta func(string)) (StreamResult, error) {
+	wireMessages := messages
+	if len(tools) > 0 && len(messages) > 0 && messages[len(messages)-1].Role == "user" {
+		// Keep the reminder next to this request so old unverified action claims
+		// do not become examples to imitate. Tool-result rounds need no reminder.
+		wireMessages = make([]Message, len(messages)+1)
+		copy(wireMessages, messages)
+		wireMessages[len(messages)] = Message{Role: "system", Content: toolActionReminder}
+	}
 	body := map[string]any{
 		"model":    p.model,
-		"messages": messages,
+		"messages": wireMessages,
 		"stream":   true,
 	}
 	if len(tools) > 0 {

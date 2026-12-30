@@ -87,6 +87,12 @@ Before synthesis every sentence is cleaned with `dialog.CleanForTTS`: emoji, mar
 
 See [`configs/config.example.yaml`](configs/config.example.yaml) for the full list of annotated options.
 
+When functions are available and the last input is a user message, the OpenAI
+client adds a request-local reminder to execute actions through tool calls and
+ground success claims in tool results. It is not stored in dialogue history or
+added after tool results. This reduces imitation of old unverified action claims;
+tool selection still depends on the model and is not guaranteed by the reminder.
+
 ### MQTT+UDP
 
 ```yaml
