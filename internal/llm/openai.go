@@ -8,21 +8,83 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
 )
 
-// Message is a chat message.
+// Message is a chat message compatible with OpenAI chat completions.
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Name       string     `json:"name,omitempty"`
 }
 
-// Chatter streams a chat completion and returns the full reply.
+// MarshalJSON omits empty content for assistant messages that carry tool calls,
+// while always keeping content on tool (and other) messages.
+func (m Message) MarshalJSON() ([]byte, error) {
+	if m.Role == "assistant" && len(m.ToolCalls) > 0 && m.Content == "" {
+		type assistantToolMsg struct {
+			Role      string     `json:"role"`
+			ToolCalls []ToolCall `json:"tool_calls"`
+			Name      string     `json:"name,omitempty"`
+		}
+		return json.Marshal(assistantToolMsg{
+			Role:      m.Role,
+			ToolCalls: m.ToolCalls,
+			Name:      m.Name,
+		})
+	}
+	type wireMsg struct {
+		Role       string     `json:"role"`
+		Content    string     `json:"content"`
+		ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+		ToolCallID string     `json:"tool_call_id,omitempty"`
+		Name       string     `json:"name,omitempty"`
+	}
+	return json.Marshal(wireMsg(m))
+}
+
+// ToolFunction describes the function invoked by a ToolCall.
+type ToolFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// ToolCall is a single tool invocation requested by the model.
+type ToolCall struct {
+	ID       string       `json:"id"`
+	Type     string       `json:"type"`
+	Function ToolFunction `json:"function"`
+}
+
+// ToolDefFunction describes a callable function exposed to the model.
+type ToolDefFunction struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+// ToolDef is an OpenAI-compatible tool definition.
+type ToolDef struct {
+	Type     string          `json:"type"`
+	Function ToolDefFunction `json:"function"`
+}
+
+// StreamResult holds the accumulated reply of a streaming completion call.
+type StreamResult struct {
+	Content      string
+	ToolCalls    []ToolCall
+	FinishReason string
+}
+
+// Chatter streams a chat completion and returns the accumulated result.
 type Chatter interface {
-	Stream(ctx context.Context, messages []Message, onDelta func(string)) (string, error)
+	Stream(ctx context.Context, messages []Message, tools []ToolDef, onDelta func(string)) (StreamResult, error)
 }
 
 // New builds the LLM client selected by config (OpenAI-compatible).
@@ -58,11 +120,25 @@ type openAI struct {
 	client          *http.Client
 }
 
-func (p *openAI) Stream(ctx context.Context, messages []Message, onDelta func(string)) (string, error) {
+type sseToolCall struct {
+	Index    *int   `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+func (p *openAI) Stream(ctx context.Context, messages []Message, tools []ToolDef, onDelta func(string)) (StreamResult, error) {
 	body := map[string]any{
 		"model":    p.model,
 		"messages": messages,
 		"stream":   true,
+	}
+	if len(tools) > 0 {
+		body["tools"] = tools
+		body["tool_choice"] = "auto"
 	}
 	if p.temperature > 0 {
 		body["temperature"] = p.temperature
@@ -75,11 +151,11 @@ func (p *openAI) Stream(ctx context.Context, messages []Message, onDelta func(st
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return "", err
+		return StreamResult{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/chat/completions", bytes.NewReader(raw))
 	if err != nil {
-		return "", err
+		return StreamResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if p.apiKey != "" {
@@ -90,15 +166,64 @@ func (p *openAI) Stream(ctx context.Context, messages []Message, onDelta func(st
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("llm request: %w", err)
+		return StreamResult{}, fmt.Errorf("llm request: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("llm http %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return StreamResult{}, fmt.Errorf("llm http %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 
 	var full strings.Builder
+	var finishReason string
+	toolCallMap := make(map[int]*ToolCall)
+	mergeToolCall := func(fallbackIdx int, tc sseToolCall) {
+		idx := fallbackIdx
+		if tc.Index != nil {
+			idx = *tc.Index
+		}
+		acc, ok := toolCallMap[idx]
+		if !ok {
+			acc = &ToolCall{}
+			toolCallMap[idx] = acc
+		}
+		if tc.ID != "" {
+			acc.ID = tc.ID
+		}
+		if tc.Type != "" {
+			acc.Type = tc.Type
+		}
+		if tc.Function.Name != "" {
+			acc.Function.Name += tc.Function.Name
+		}
+		if tc.Function.Arguments != "" {
+			acc.Function.Arguments += tc.Function.Arguments
+		}
+	}
+
+	buildResult := func() StreamResult {
+		res := StreamResult{
+			Content:      full.String(),
+			FinishReason: finishReason,
+		}
+		if len(toolCallMap) > 0 {
+			indices := make([]int, 0, len(toolCallMap))
+			for idx := range toolCallMap {
+				indices = append(indices, idx)
+			}
+			sort.Ints(indices)
+			res.ToolCalls = make([]ToolCall, 0, len(indices))
+			for _, idx := range indices {
+				tc := *toolCallMap[idx]
+				if tc.Type == "" {
+					tc.Type = "function"
+				}
+				res.ToolCalls = append(res.ToolCalls, tc)
+			}
+		}
+		return res
+	}
+
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
@@ -116,11 +241,14 @@ func (p *openAI) Stream(ctx context.Context, messages []Message, onDelta func(st
 		var chunk struct {
 			Choices []struct {
 				Delta struct {
-					Content string `json:"content"`
+					Content   string        `json:"content"`
+					ToolCalls []sseToolCall `json:"tool_calls"`
 				} `json:"delta"`
 				Message struct {
-					Content string `json:"content"`
+					Content   string        `json:"content"`
+					ToolCalls []sseToolCall `json:"tool_calls"`
 				} `json:"message"`
+				FinishReason *string `json:"finish_reason"`
 			} `json:"choices"`
 			Error *struct {
 				Message string `json:"message"`
@@ -130,9 +258,35 @@ func (p *openAI) Stream(ctx context.Context, messages []Message, onDelta func(st
 			continue
 		}
 		if chunk.Error != nil {
-			return full.String(), fmt.Errorf("llm stream error: %s", chunk.Error.Message)
+			return buildResult(), fmt.Errorf("llm stream error: %s", chunk.Error.Message)
 		}
 		for _, ch := range chunk.Choices {
+			if ch.FinishReason != nil && *ch.FinishReason != "" {
+				finishReason = *ch.FinishReason
+			}
+			for i, tc := range ch.Delta.ToolCalls {
+				mergeToolCall(i, tc)
+			}
+			if len(ch.Message.ToolCalls) > 0 {
+				for i, tc := range ch.Message.ToolCalls {
+					idx := i
+					if tc.Index != nil {
+						idx = *tc.Index
+					}
+					typ := tc.Type
+					if typ == "" {
+						typ = "function"
+					}
+					toolCallMap[idx] = &ToolCall{
+						ID:   tc.ID,
+						Type: typ,
+						Function: ToolFunction{
+							Name:      tc.Function.Name,
+							Arguments: tc.Function.Arguments,
+						},
+					}
+				}
+			}
 			delta := ch.Delta.Content
 			if delta == "" {
 				delta = ch.Message.Content
@@ -148,9 +302,9 @@ func (p *openAI) Stream(ctx context.Context, messages []Message, onDelta func(st
 	}
 	if err := sc.Err(); err != nil {
 		if ctx.Err() != nil {
-			return full.String(), ctx.Err()
+			return buildResult(), ctx.Err()
 		}
-		return full.String(), fmt.Errorf("llm stream read: %w", err)
+		return buildResult(), fmt.Errorf("llm stream read: %w", err)
 	}
-	return full.String(), nil
+	return buildResult(), nil
 }

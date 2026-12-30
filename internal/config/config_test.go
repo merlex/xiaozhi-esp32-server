@@ -131,6 +131,10 @@ func flatten(v any, prefix string) []string {
 		for k, val := range tv {
 			out = append(out, flatten(val, prefix+"."+k)...)
 		}
+	case []any:
+		for i, val := range tv {
+			out = append(out, flatten(val, prefix+"["+string(rune('0'+i))+"]")...)
+		}
 	case string:
 		if tv != "" {
 			out = append(out, prefix+"="+tv)
@@ -226,5 +230,135 @@ func TestCleanTTSTextConfig(t *testing.T) {
 	}
 	if cfg2.Chat.CleanTTSText {
 		t.Fatal("clean_tts_text: false was not applied")
+	}
+}
+
+func TestMCPToolsMediaConfigAndMasking(t *testing.T) {
+	t.Setenv("XIAOZHI_TOOLS_SEARCH_API_KEY", "env-search-secret")
+	t.Setenv("XIAOZHI_TOOLS_SEARCH_FOLDER_ID", "env-folder-id")
+	p := writeTemp(t, `
+chat:
+  abort_late_window: "750ms"
+mcp:
+  enabled: true
+  max_rounds: 3
+  tool_timeout: "8s"
+  confirm_timeout: "45s"
+  result_max_bytes: 2048
+  allowed_tools:
+    - builtin__weather
+    - device__*
+    - mcp__search__*
+  device:
+    enabled: true
+    timeout: "4s"
+  servers:
+    - name: fs
+      transport: stdio
+      command: npx
+      args: ["-y", "server"]
+      env:
+        CUSTOM_KEY: "super-env-val"
+      enabled: false
+      confirm_tools: ["mcp__fs__write_file"]
+    - name: search
+      transport: http
+      url: "https://mcp.example.com/mcp"
+      headers:
+        Authorization: "Bearer super-header-token"
+      enabled: false
+tools:
+  weather:
+    default_city: "Казань"
+  news:
+    feeds: ["https://example.com/rss"]
+    max_items: 3
+  search:
+    provider: " Tavily "
+media:
+  enabled: true
+  max_minutes: 15
+  stream_timeout: "6s"
+  allow_private_streams: false
+`)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Chat.AbortLateWindow.D() != 750*time.Millisecond {
+		t.Fatalf("abort_late_window=%v", cfg.Chat.AbortLateWindow.D())
+	}
+	if !cfg.MCP.Enabled || cfg.MCP.MaxRounds != 3 || cfg.MCP.ConfirmTimeout.D() != 45*time.Second || cfg.MCP.ResultMaxBytes != 2048 {
+		t.Fatalf("unexpected mcp config: %+v", cfg.MCP)
+	}
+	if cfg.Tools.Search.Provider != "tavily" || cfg.Tools.Search.APIKey != "env-search-secret" || cfg.Tools.Search.FolderID != "env-folder-id" {
+		t.Fatalf("unexpected search config: %+v", cfg.Tools.Search)
+	}
+	if !cfg.Media.Enabled || cfg.Media.MaxMinutes != 15 || cfg.Media.StreamTimeout.D() != 6*time.Second {
+		t.Fatalf("unexpected media config: %+v", cfg.Media)
+	}
+	flat := strings.ToLower(strings.Join(flatten(cfg.Masked(), ""), "|"))
+	for _, secret := range []string{"super-env-val", "super-header-token", "env-search-secret"} {
+		if strings.Contains(flat, secret) {
+			t.Fatalf("secret %q leaked in masked config: %s", secret, flat)
+		}
+	}
+}
+
+func TestMCPToolsMediaDefaultsAndValidation(t *testing.T) {
+	def, err := Load(writeTemp(t, "admin:\n  enabled: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Chat.AbortLateWindow.D() != 500*time.Millisecond {
+		t.Fatalf("default abort_late_window=%v", def.Chat.AbortLateWindow.D())
+	}
+	if def.MCP.Enabled || def.MCP.MaxRounds != 4 || def.MCP.ToolTimeout.D() != 10*time.Second ||
+		def.MCP.ConfirmTimeout.D() != 60*time.Second || def.MCP.ResultMaxBytes != 4096 ||
+		!def.MCP.Device.Enabled || def.MCP.Device.Timeout.D() != 5*time.Second {
+		t.Fatalf("unexpected mcp defaults: %+v", def.MCP)
+	}
+	if def.Tools.Weather.DefaultCity != "Москва" || def.Tools.News.MaxItems != 5 || len(def.Tools.News.Feeds) == 0 {
+		t.Fatalf("unexpected tools defaults: %+v", def.Tools)
+	}
+	if def.Media.Enabled || def.Media.MaxMinutes != 30 || def.Media.StreamTimeout.D() != 10*time.Second || def.Media.AllowPrivateStreams {
+		t.Fatalf("unexpected media defaults: %+v", def.Media)
+	}
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"abort_late_window_neg", "chat:\n  abort_late_window: \"-1s\"\n", "abort_late_window"},
+		{"max_rounds_zero", "mcp:\n  max_rounds: 0\n", "max_rounds"},
+		{"confirm_timeout_zero", "mcp:\n  confirm_timeout: \"0s\"\n", "confirm_timeout"},
+		{"result_max_bytes_zero", "mcp:\n  result_max_bytes: 0\n", "result_max_bytes"},
+		{"dup_server", "mcp:\n  servers:\n    - {name: s1, transport: stdio, command: echo}\n    - {name: s1, transport: stdio, command: echo}\n", "duplicate"},
+		{"bad_transport", "mcp:\n  servers:\n    - {name: s1, transport: grpc}\n", "transport"},
+		{"stdio_no_cmd", "mcp:\n  servers:\n    - {name: s1, transport: stdio}\n", "command"},
+		{"http_no_url", "mcp:\n  servers:\n    - {name: s1, transport: http}\n", "url"},
+		{"bad_search_provider", "tools:\n  search:\n    provider: google\n", "tools.search.provider"},
+		{"yandex_no_api_key", "tools:\n  search:\n    provider: yandex\n    folder_id: b1g123\n", "tools.search.api_key"},
+		{"yandex_no_folder_id", "tools:\n  search:\n    provider: yandex\n    api_key: secret\n", "tools.search.folder_id"},
+		{"media_max_minutes_zero", "media:\n  enabled: true\n  max_minutes: 0\n", "media.max_minutes"},
+		{"media_stream_timeout_zero", "media:\n  enabled: true\n  stream_timeout: \"0s\"\n", "media.stream_timeout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeTemp(t, tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestExampleConfigLoads(t *testing.T) {
+	cfg, err := Load("../../configs/config.example.yaml")
+	if err != nil {
+		t.Fatalf("example config must load cleanly: %v", err)
+	}
+	if cfg.MCP.Enabled || cfg.Media.Enabled {
+		t.Fatalf("example config must keep mcp/media disabled by default")
 	}
 }

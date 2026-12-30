@@ -11,13 +11,15 @@
 - **Транспорты:** WebSocket `/xiaozhi/v1/` (форматы `opus` и `pcm`) и встроенный MQTT+UDP-шлюз в том же процессе (AES-128-CTR, `nonce`/`connectionId`, sequence-фильтр, UDP probe v2).
 - **OTA:** `POST /xiaozhi/ota/` — выдаёт `websocket{url,token}` или `mqtt{...}` параметры. Авторизация WebSocket — upstream HMAC-токен (`<base64url(HMAC-SHA256)>.<ts>`), при непустом `mqttudp.signature_key` MQTT-пароль — `Base64(HMAC-SHA256(key, client_id|username))`. Независимые переключатели WS/MQTT auth.
 - **Голосовой конвейер:** энергетический VAD (pure Go), сегментация речи, ASR, стриминговый LLM (OpenAI-compatible SSE), TTS по предложениям, Opus SILK wideband 16 кГц/60 мс (`pion/opus`, pure Go) или сырой PCM. Без CGO, ffmpeg и Python.
-- **Прерывание:** явный `abort` от устройства и **ASR-barge-in** (новая распознанная реплика во время ответа отменяет текущий ответ и запускает новый; отключается `chat.barge_in: none`, не работает в `manual`). Повторяет upstream-эвристику позднего `abort`.
+- **MCP и инструменты ассистента (включаются `mcp.enabled: true`):** стриминговый OpenAI-compatible function calling (`delta.tool_calls`), клиенты MCP stdio и Streamable HTTP/SSE, per-session MCP устройства xiaozhi (`type:"mcp"`, `withUserTools: false`), встроенные инструменты `weather` (Open-Meteo), `news` (RSS/Atom), опциональный `search` (Tavily через `XIAOZHI_TOOLS_SEARCH_API_KEY` или Yandex Cloud Search API v2 через `XIAOZHI_TOOLS_SEARCH_API_KEY` + `tools.search.folder_id` / `XIAOZHI_TOOLS_SEARCH_FOLDER_ID`) и онлайн-радио (`play_radio`/`stop_media` через RadioBrowser). Безопасность: allowlist (точное имя или префикс с `*`), голосовое подтверждение `confirm` со строгим совпадением всей фразы, маскирование `mcp.servers[].env/headers`, запрет логирования аргументов и результатов инструментов, SSRF-проверка в `DialContext` (`Proxy: nil`).
+- **Онлайн-радио (`media.enabled: true`):** серверный поток MP3 → PCM 16 кГц mono (кадры по 960 сэмплов / 60 мс) → существующий `outQueue`/`audioSender` (Opus SILK WB или WS PCM) в открытом аудиоканале (одинаково работает на WS и MQTT+UDP, без `notify` и HTTP Ogg endpoint). Профиль SILK WB 16 кГц mono ориентирован на речь; качество музыки ниже 48 кГц CELT.
+- **Прерывание:** явный `abort` от устройства и **ASR-barge-in** (новая распознанная реплика во время ответа отменяет текущий ответ и запускает новый; отключается `chat.barge_in: none`, не работает в `manual`). Гибридный контракт late-abort (`chat.abort_late_window`, по умолчанию `500ms`): поздний `abort` игнорируется только внутри окна после barge-in в `phaseThinking`; вне окна и в фазах tool/confirm/радио отменяет немедленно; в простое очищает pending confirm без `tts stop`.
 - **Провайдеры:** LLM — любой OpenAI-совместимый (`/chat/completions`, streaming: DeepSeek, Ollama, OpenRouter, OpenAI и т.д.); ASR — OpenAI-compatible HTTP (`/audio/transcriptions`) и FunASR Server по WebSocket-протоколу upstream; TTS — EdgeTTS (бесплатно, онлайн), OpenAI-compatible (`/audio/speech`, `response_format: pcm`).
 - **Память диалога:** JSONL на устройство (`data/devices/<device>/history.jsonl`), окно по числу сообщений/символов, реестр устройств.
 - **Встроенная админка:** `/admin/` (HTML + JSON API под Bearer-токеном) — статус/RSS/goroutines/метрики этапов, сессии, устройства, конфиг с маскированием секретов, тест провайдеров, hot-reload части настроек.
 - **Наблюдаемость:** структурные логи `slog`, тайминги этапов, счётчики ошибок/дропов.
 
-Вне MVP (этап 2, см. план): локальные модели ASR/TTS, серверный AEC и мгновенный VAD-abort, MCP/IoT-инструменты, vision, RAG, voiceprint, клонирование голоса, звонки между устройствами, CELT 48 кГц/20 мс, Java/Vue-менеджер.
+Вне MVP (этап 2, см. план): локальные модели ASR/TTS, серверный AEC и мгновенный VAD-abort, vision, RAG, voiceprint, клонирование голоса, звонки между устройствами, CELT 48 кГц/20 мс, локальная/онлайн-музыка, `notify`/push-уведомления в `Idle`, внешний MCP endpoint, Java/Vue-менеджер.
 
 ## Быстрый старт
 
@@ -106,8 +108,8 @@ mqttudp:
 
 Включите `admin.enabled: true` и задайте `admin.token` (или env `XIAOZHI_ADMIN_TOKEN`). Откройте `http://<сервер>:8003/admin/`, введите токен — он хранится в `sessionStorage` и передаётся только в `Authorization: Bearer` к `/admin/api/*`.
 
-API: `GET /admin/api/status`, `/devices`, `/sessions`, `/config`; `POST /admin/api/providers/test`, `/reload`.
-Hot-reload (без рестарта): `chat.system_prompt`, таймауты `chat`, `chat.clean_tts_text`, лимиты истории, `chat.barge_in`, `log.level` — применяются к новым сессиям; активные сессии продолжают со своим снапшотом. Провайдеры/порты/транспорты/секреты требуют рестарта.
+API: `GET /admin/api/status`, `/devices`, `/sessions`, `/config`, `/mcp/servers`, `/mcp/tools`; `POST /admin/api/providers/test`, `/mcp/test`, `/reload`.
+Hot-reload (без рестарта): `chat.system_prompt`, таймауты `chat`, `chat.abort_late_window`, `chat.clean_tts_text`, лимиты истории, `chat.barge_in`, снапшоты `mcp`/`tools`/`media` и `log.level` — применяются к новым сессиям; активные сессии удерживают свой снапшот через `runtime.Provider.Acquire()`. Порты/транспорты/листенеры требуют рестарта.
 
 ## Деплой на Raspberry Pi
 

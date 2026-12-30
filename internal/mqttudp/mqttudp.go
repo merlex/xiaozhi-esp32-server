@@ -175,7 +175,13 @@ func (s *Service) onPublish(c *mqttbroker.Client, _ string, payload []byte) {
 }
 
 func (s *Service) handleHello(c *mqttbroker.Client, raw []byte) {
-	deps := s.prov.Get()
+	deps, releaseDeps := s.prov.Acquire()
+	released := false
+	defer func() {
+		if !released {
+			releaseDeps()
+		}
+	}()
 	ucfg := deps.Cfg.MQTTUDP
 	replyTopic := "devices/p2p/" + c.MacSafe()
 	sendErr := func(msg string) {
@@ -249,12 +255,15 @@ func (s *Service) handleHello(c *mqttbroker.Client, raw []byte) {
 		ASR:      deps.ASR,
 		LLM:      deps.LLM,
 		TTS:      deps.TTS,
+		Tools:    deps.Tools,
 		History:  deps.History,
 		Registry: deps.Sessions,
 		Metrics:  deps.Metrics,
 		Logger:   s.logger,
+		OnClose:  func(string) { releaseDeps() },
 	}
 	sess := session.New(opts)
+	released = true
 	e.session = sess
 	// Register only after e.session is set: the UDP reader looks entries up by connectionId.
 	s.mu.Lock()
@@ -370,6 +379,10 @@ func (e *entry) sendAudio(payload []byte) {
 	if e.remote != nil {
 		cp := *e.remote
 		remote = &cp
+	}
+	if remote != nil {
+		// Keep udp_timeout alive during long outbound audio streams (e.g. online radio).
+		e.lastActivity = time.Now()
 	}
 	e.mu.Unlock()
 	if remote == nil {

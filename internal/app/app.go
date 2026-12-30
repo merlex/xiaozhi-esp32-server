@@ -3,7 +3,9 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/admin"
@@ -13,11 +15,14 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/dialog"
 	"github.com/merlex/xiaozhi-esp32-server/internal/llm"
 	"github.com/merlex/xiaozhi-esp32-server/internal/logging"
+	"github.com/merlex/xiaozhi-esp32-server/internal/mcp"
 	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
 	"github.com/merlex/xiaozhi-esp32-server/internal/mqttudp"
 	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
 	"github.com/merlex/xiaozhi-esp32-server/internal/server"
 	"github.com/merlex/xiaozhi-esp32-server/internal/sessionreg"
+	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
+	"github.com/merlex/xiaozhi-esp32-server/internal/tools/builtin"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tts"
 )
 
@@ -49,7 +54,7 @@ func New(configPath string) (*App, error) {
 	sessions := sessionreg.New()
 	devices := device.NewRegistry(cfg.Chat.RegistryFile)
 	history := dialog.NewStore(cfg.Chat.HistoryDir)
-	deps, err := xruntime.Build(cfg, logger, history, devices, sessions, m)
+	deps, err := xruntime.Build(cfg, logger, history, devices, sessions, m, xruntime.WithToolProviders(builtin.NewProvider(cfg)))
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +113,7 @@ func (a *App) shutdown() {
 	if a.mqttSvc != nil {
 		a.mqttSvc.Close()
 	}
+	a.prov.Close()
 }
 
 // HTTPAddr returns the bound HTTP address (after Run/Start).
@@ -122,11 +128,11 @@ func (a *App) Reload() error {
 	if err != nil {
 		return err
 	}
-	deps, err := xruntime.Build(cfg, a.logger, a.history, a.devices, a.sessions, a.metrics)
+	deps, err := xruntime.Build(cfg, a.logger, a.history, a.devices, a.sessions, a.metrics, xruntime.WithToolProviders(builtin.NewProvider(cfg)))
 	if err != nil {
 		return err
 	}
-	a.prov.Set(deps)
+	a.prov.Swap(deps)
 	a.levelVar.Set(logging.ParseLevel(cfg.Log.Level))
 	a.logger.Info("config reloaded", "providers", cfg.ASR.Provider+"/"+cfg.LLM.Provider+"/"+cfg.TTS.Provider)
 	return nil
@@ -175,7 +181,7 @@ func (a *App) TestProviders(ctx context.Context) map[string]any {
 		}
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		_, err = ch.Stream(cctx, []llm.Message{{Role: "user", Content: "ping"}}, nil)
+		_, err = ch.Stream(cctx, []llm.Message{{Role: "user", Content: "ping"}}, nil, nil)
 		return err
 	})
 	test("tts", func() error {
@@ -205,4 +211,67 @@ func (a *App) TestProviders(ctx context.Context) map[string]any {
 		return err
 	})
 	return res
+}
+
+func (a *App) MCPServers() any {
+	deps, release := a.prov.Acquire()
+	defer release()
+	if deps == nil || deps.MCP == nil {
+		return []mcp.ServerStatus{}
+	}
+	st := deps.MCP.Statuses()
+	if st == nil {
+		return []mcp.ServerStatus{}
+	}
+	return st
+}
+
+func (a *App) MCPTools(ctx context.Context) any {
+	deps, release := a.prov.Acquire()
+	defer release()
+	if deps == nil || deps.Tools == nil {
+		return []map[string]any{}
+	}
+	defs := deps.Tools.Tools(ctx)
+	out := make([]map[string]any, 0, len(defs))
+	for _, d := range defs {
+		out = append(out, map[string]any{
+			"name":         d.Name,
+			"original":     d.Original,
+			"provider":     d.Provider,
+			"description":  d.Description,
+			"confirm":      d.Confirm,
+			"session_only": d.SessionOnly,
+			"parameters":   d.Parameters,
+		})
+	}
+	return out
+}
+
+func (a *App) TestMCPTool(ctx context.Context, name string, args json.RawMessage, confirm bool) (any, int) {
+	deps, release := a.prov.Acquire()
+	defer release()
+	if deps == nil || deps.Tools == nil {
+		return map[string]any{"ok": false, "error": "tool registry unavailable"}, http.StatusNotFound
+	}
+	def, ok := deps.Tools.Lookup(ctx, name)
+	if !ok {
+		return map[string]any{"ok": false, "error": "tool not found or disallowed"}, http.StatusNotFound
+	}
+	if def.SessionOnly || def.Provider == "device" {
+		return map[string]any{"ok": false, "error": "tool requires an active device session"}, http.StatusConflict
+	}
+	if def.Confirm && !confirm {
+		return map[string]any{"ok": false, "error": "confirmation required; pass confirm: true"}, http.StatusConflict
+	}
+	res, err := deps.Tools.Call(ctx, tools.CallContext{Admin: true, ConfirmApproved: confirm}, name, args)
+	out := map[string]any{
+		"ok":       err == nil && !res.IsError,
+		"content":  res.Content,
+		"is_error": res.IsError,
+	}
+	if err != nil {
+		out["error"] = err.Error()
+	}
+	return out, http.StatusOK
 }

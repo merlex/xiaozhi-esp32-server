@@ -46,8 +46,12 @@ cmd/xiaozhi-go ── internal/app
 
 - `connCtx` — на соединение (отменяется при закрытии/таймауте/`goodbye`).
 - `turnCtx` — на реплику, дочерний `connCtx`; отменяется при `abort`, barge-in, завершении, закрытии соединения.
-- Все результаты LLM/TTS проверяются по `turnID == currentTurnID` перед `tts stop`/записью в историю; запоздалые дельты/результаты отбрасываются.
-- `goleak` в тестах пакета `session` проверяет отсутствие утечек горутин.
+- `llmCtx` — отдельный дочерний от `turnCtx` бюджет на фазу LLM/tool-цикла (`chat.llm_timeout`, fallback `60s`). При исчерпании `llmCtx` воркер шлёт `evTurnAbort` (`llm_budget_exceeded`), event loop вызывает `abortCurrent()`. При confirm-паузе остаток бюджета сохраняется, TTS вопроса и ожидание человека его не расходуют; после получения финального текста `llmCtx` освобождается до TTS/радио.
+- `streamCtx` — дочерний от `turnCtx` контекст онлайн-радиопотока (`media.max_minutes`). Активность сессии поддерживается событием `evActivity` (интервал защищён от `chat.idle_timeout == 0` нижней границей `50ms`) и `s.touch()` в `handleTurnFinished`; на MQTT+UDP `e.sendAudio()` обновляет `e.lastActivity`.
+- `media.Controller` — per-session координатор `TurnToken`/поколения и отложенного `PlaybackRequest` (`StartTurn`/`SetPending`/`TakePending`/`Cancel`/`Stop`/`Pause`/`Close`). Confirm-пауза передаёт запрос через `Pause`, согласие переносит его на новый токен в `startConfirmResume` (обязательный новый `tts start`, без `stt`/`Metrics.Turns`), отказ удаляет его и добавляет отменяющие `tool`-результаты для всех `remaining[current:]`.
+- Фаза хода `turnPhase` (`phaseThinking`, `phaseTool`, `phaseConfirm`, `phaseRadio`) защищена `phaseMu` с проверкой `currentTurnID == turnID && turnID >= phaseTurnID`, чтобы `handleAbort()` в event loop безопасно применял окно `chat.abort_late_window` (`Q15=B`).
+- Все результаты LLM/TTS проверяются по `turnID == currentTurnID` перед `tts stop`/записью в историю (`evAssistantReply` сохраняет ответ ассистента до старта радиопотока с проверкой `turnID` и `CleanForTTS`).
+- `goleak` в тестах пакетов `session`, `mcp`, `media` проверяет отсутствие утечек горутин.
 
 ## Очереди и лимиты
 
@@ -80,15 +84,16 @@ cmd/xiaozhi-go ── internal/app
 ## Конфигурация и reload
 
 - `internal/config.Load` → дефолты → YAML → env-overrides (`XIAOZHI_*`) → `Validate`.
-- `runtime.Provider` хранит `atomic.Pointer[Deps]` (Cfg + ASR/LLM/TTS + сторы + метрики). Новые сессии берут актуальный снапшот; активные продолжают со своим.
-- `App.Reload` (админка `POST /admin/api/reload`): перечитывает файл, валидирует, собирает новые провайдеры, атомарно подменяет снапшот, обновляет `log.level`. Изменения портов/транспортов/секретов требуют рестарта.
-- `Cfg.Masked()` маскирует `*secret*`, `*token*`, `api_key`, `signature_key`, `password` → `***`.
+- `runtime.Provider` хранит активный снапшот `Deps` (Cfg + ASR/LLM/TTS + MCP manager + Tools registry + сторы + метрики) с базовой ссылкой `refcount = 1`. Сессии (`ws.go`, `mqttudp.go`) и админские MCP-хендлеры вызывают `Acquire()`/`release()`.
+- `App.Reload` (админка `POST /admin/api/reload`): перечитывает файл, валидирует, собирает новые провайдеры/MCP-менеджер, вызывает `Provider.Swap(deps)` (освобождает базовую ссылку старого снапшота; `oldDeps.Close()` вызывается **вне мьютекса** сразу при `refcount == 0` в простое или после закрытия последней держащей его сессии/запроса) и обновляет `log.level`. Изменения портов/транспортов требуют рестарта.
+- MCP reconnect имеет одного retry-воркера на сервер. После публикации нового клиента воркер проверяет под `managedServer.mu`, что тот всё ещё `connected`, и под той же блокировкой освобождает `reconnecting`. Если HTTP-вызов или stdio watcher уже зарегистрировал повторный сбой, воркер продолжает попытки с backoff; сбой после освобождения флага запускает нового воркера. Завершившийся воркер не сбрасывает флаг своего преемника. Восстанавливаются соединение и каталог, но не повторяются неудачные `tools/call` с возможными внешними эффектами.
+- `Cfg.Masked()` рекурсивно обходит вложенные карты и списки (`[]any`), маскируя `*secret*`, `*token*`, `api_key`, `signature_key`, `password` и **все** непустые строковые значения словарей `env` и `headers` → `***`.
 
 ## Админка
 
 - `GET /admin/` — публичная статическая HTML-оболочка (`embed`), без данных и секретов; при выключенной админке (`admin.enabled=false` или пустой `admin.token`) маршрут не регистрируется → 404.
 - Токен вводится в UI, хранится в `sessionStorage`, передаётся только в `Authorization: Bearer` к `/admin/api/*`.
-- API: `status`, `devices`, `sessions`, `config`, `providers/test` (POST), `reload` (POST). Без токена — 401; >10 неудач с одного IP за минуту — 429.
+- API: `status`, `devices`, `sessions`, `config`, `providers/test` (POST), `mcp/servers`, `mcp/tools`, `mcp/test` (POST: allowlist → 404, `SessionOnly`/`device__*` → 409, `confirm` без флага → 409), `reload` (POST). Без токена — 401; >10 неудач с одного IP за минуту — 429.
 
 ## Метрики
 

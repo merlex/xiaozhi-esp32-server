@@ -24,6 +24,9 @@ type Backend interface {
 	Sessions() any
 	MaskedConfig() any
 	TestProviders(ctx context.Context) map[string]any
+	MCPServers() any
+	MCPTools(ctx context.Context) any
+	TestMCPTool(ctx context.Context, name string, args json.RawMessage, confirm bool) (any, int)
 	Reload() error
 }
 
@@ -105,6 +108,43 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		writeJSON(w, http.StatusOK, h.backend.TestProviders(ctx))
+	case "/admin/api/mcp/servers":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, h.backend.MCPServers())
+	case "/admin/api/mcp/tools":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		writeJSON(w, http.StatusOK, h.backend.MCPTools(ctx))
+	case "/admin/api/mcp/test":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+			Confirm   bool            `json:"confirm"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		req.Name = strings.TrimSpace(req.Name)
+		if req.Name == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "name is required"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		body, code := h.backend.TestMCPTool(ctx, req.Name, req.Arguments, req.Confirm)
+		writeJSON(w, code, body)
 	case "/admin/api/reload":
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})

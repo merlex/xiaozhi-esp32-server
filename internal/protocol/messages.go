@@ -90,6 +90,13 @@ type ListenMessage struct {
 	Text  string `json:"text,omitempty"`
 }
 
+// MCPMessage wraps a JSON-RPC 2.0 MCP payload exchanged over WS/MQTT control messages.
+type MCPMessage struct {
+	Type      string          `json:"type"`
+	SessionID string          `json:"session_id,omitempty"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
 // ParseHello decodes a hello message.
 func ParseHello(data []byte) (*Hello, error) {
 	var h Hello
@@ -107,6 +114,7 @@ type Features struct {
 	HasUDPProbe bool
 	UDPProbe    bool
 	AEC         bool
+	MCP         bool
 }
 
 // ParseMQTTFeatures strictly validates hello.features per R13 / gateway app.js:1022-1033.
@@ -134,6 +142,9 @@ func ParseMQTTFeatures(raw json.RawMessage) (Features, error) {
 	if v, ok := obj["aec"]; ok {
 		_ = json.Unmarshal(v, &f.AEC)
 	}
+	if v, ok := obj["mcp"]; ok {
+		_ = json.Unmarshal(v, &f.MCP)
+	}
 	return f, nil
 }
 
@@ -149,6 +160,9 @@ func ParseWSFeatures(raw json.RawMessage) Features {
 	}
 	if v, ok := obj["aec"]; ok {
 		_ = json.Unmarshal(v, &f.AEC)
+	}
+	if v, ok := obj["mcp"]; ok {
+		_ = json.Unmarshal(v, &f.MCP)
 	}
 	return f
 }

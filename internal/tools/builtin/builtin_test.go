@@ -1,0 +1,167 @@
+package builtin
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
+)
+
+func TestWeatherDefaultCityAndError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/search":
+			fmt.Fprint(w, `{"results":[{"name":"Москва","country":"Россия","latitude":55.75,"longitude":37.61}]}`)
+		case "/v1/forecast":
+			fmt.Fprint(w, `{"current":{"temperature_2m":12.5,"apparent_temperature":10.2,"relative_humidity_2m":60,"wind_speed_10m":15.0,"weather_code":1}}`)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Tools.Weather.DefaultCity = "Москва"
+	p := NewProvider(cfg, WithWeatherURLs(srv.URL, srv.URL))
+
+	res, err := p.Call(context.Background(), tools.CallContext{}, "weather", json.RawMessage(`{}`))
+	if err != nil || res.IsError {
+		t.Fatalf("weather call: res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(res.Content, "Москва") || !strings.Contains(res.Content, "12.5") {
+		t.Fatalf("unexpected weather summary: %q", res.Content)
+	}
+}
+
+func TestNewsRSSAndAtomAndTopicFilter(t *testing.T) {
+	rssSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `<rss><channel><title>Feed1</title>
+			<item><title>Go 1.27 released</title><link>https://ex/1</link><pubDate>Mon</pubDate><description>language update</description></item>
+			<item><title>Weather today</title><link>https://ex/2</link><pubDate>Mon</pubDate><description>sunny</description></item>
+		</channel></rss>`)
+	}))
+	defer rssSrv.Close()
+	atomSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `<feed><title>Feed2</title>
+			<entry><title>Atom Go tips</title><link href="https://ex/3"/><updated>2026-01-01</updated><summary>golang</summary></entry>
+		</feed>`)
+	}))
+	defer atomSrv.Close()
+
+	cfg := config.Default()
+	cfg.Tools.News.Feeds = []string{rssSrv.URL, atomSrv.URL}
+	cfg.Tools.News.MaxItems = 5
+	p := NewProvider(cfg)
+
+	res, err := p.Call(context.Background(), tools.CallContext{}, "news", json.RawMessage(`{"topic":"go"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("news call: res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(res.Content, "Go 1.27") || !strings.Contains(res.Content, "Atom Go tips") || strings.Contains(res.Content, "Weather today") {
+		t.Fatalf("unexpected filtered news: %q", res.Content)
+	}
+}
+
+func TestSearchOmittedWithoutKeyAndTavilyYandexMocks(t *testing.T) {
+	cfg := config.Default()
+	p := NewProvider(cfg)
+	defs, _ := p.List(context.Background())
+	for _, d := range defs {
+		if d.Original == "search" {
+			t.Fatal("search must be omitted when unconfigured")
+		}
+	}
+
+	tavilySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"results":[{"title":"T1","url":"https://t/1","content":"snippet"}]}`)
+	}))
+	defer tavilySrv.Close()
+	cfg.Tools.Search = config.SearchToolConfig{Provider: "tavily", APIKey: "k", BaseURL: tavilySrv.URL}
+	p = NewProvider(cfg)
+	defs, _ = p.List(context.Background())
+	found := false
+	for _, d := range defs {
+		if d.Original == "search" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("search must be listed when provider and key are configured")
+	}
+	res, err := p.Call(context.Background(), tools.CallContext{}, "search", json.RawMessage(`{"query":"xiaozhi"}`))
+	if err != nil || !strings.Contains(res.Content, "T1") {
+		t.Fatalf("tavily call: res=%+v err=%v", res, err)
+	}
+
+	yandexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/web/search" {
+			http.Error(w, "bad method or path", http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Header.Get("Authorization") != "Api-Key yk" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+			http.Error(w, "bad content type", http.StatusBadRequest)
+			return
+		}
+		var body struct {
+			Query struct {
+				SearchType string `json:"searchType"`
+				QueryText  string `json:"queryText"`
+			} `json:"query"`
+			FolderID       string `json:"folderId"`
+			ResponseFormat string `json:"responseFormat"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if body.Query.SearchType != "SEARCH_TYPE_RU" || body.Query.QueryText != "go" ||
+			body.FolderID != "b1gfolder" || body.ResponseFormat != "FORMAT_XML" {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		xmlBody := `<yandexsearch><response><results><grouping><group><doc><url>https://y/1</url><title><hlword>Go</hlword> lang</title><passages><passage>Fast <hlword>compiled</hlword> language</passage></passages></doc></group></grouping></results></response></yandexsearch>`
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"rawData": base64.StdEncoding.EncodeToString([]byte(xmlBody)),
+		})
+	}))
+	defer yandexSrv.Close()
+
+	// Without folder_id, yandex search must be omitted from List().
+	cfg.Tools.Search = config.SearchToolConfig{Provider: "yandex", APIKey: "yk", BaseURL: yandexSrv.URL}
+	p = NewProvider(cfg)
+	defs, _ = p.List(context.Background())
+	for _, d := range defs {
+		if d.Original == "search" {
+			t.Fatal("yandex search must be omitted when folder_id is empty")
+		}
+	}
+
+	cfg.Tools.Search = config.SearchToolConfig{Provider: "yandex", APIKey: "yk", FolderID: "b1gfolder", BaseURL: yandexSrv.URL}
+	p = NewProvider(cfg)
+	res, err = p.Call(context.Background(), tools.CallContext{}, "search", json.RawMessage(`{"query":"go"}`))
+	if err != nil || !strings.Contains(res.Content, "Go lang") || !strings.Contains(res.Content, "Fast compiled language") {
+		t.Fatalf("yandex v2 call: res=%+v err=%v", res, err)
+	}
+	if strings.Contains(res.Content, "hlword") {
+		t.Fatalf("expected <hlword> tags stripped, got %q", res.Content)
+	}
+
+	badB64Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"rawData": "!!!not-base64!!!"})
+	}))
+	defer badB64Srv.Close()
+	cfg.Tools.Search = config.SearchToolConfig{Provider: "yandex", APIKey: "yk", FolderID: "b1gfolder", BaseURL: badB64Srv.URL}
+	p = NewProvider(cfg)
+	if _, err := p.Call(context.Background(), tools.CallContext{}, "search", json.RawMessage(`{"query":"go"}`)); err == nil {
+		t.Fatal("expected error on invalid base64 rawData")
+	}
+}

@@ -27,6 +27,27 @@ func (f *fakeBackend) MaskedConfig() any {
 func (f *fakeBackend) TestProviders(context.Context) map[string]any {
 	return map[string]any{"llm": map[string]any{"ok": true}}
 }
+func (f *fakeBackend) MCPServers() any {
+	return []map[string]any{{"name": "mock", "transport": "stdio", "enabled": true, "status": "connected", "tool_count": 1}}
+}
+func (f *fakeBackend) MCPTools(context.Context) any {
+	return []map[string]any{{"name": "builtin__weather", "provider": "builtin", "confirm": false, "session_only": false}}
+}
+func (f *fakeBackend) TestMCPTool(_ context.Context, name string, _ json.RawMessage, confirm bool) (any, int) {
+	switch name {
+	case "builtin__play_radio":
+		return map[string]any{"ok": false, "error": "tool requires an active device session"}, http.StatusConflict
+	case "mcp__fs__write_file":
+		if !confirm {
+			return map[string]any{"ok": false, "error": "confirmation required"}, http.StatusConflict
+		}
+		return map[string]any{"ok": true, "content": "wrote"}, http.StatusOK
+	case "builtin__weather":
+		return map[string]any{"ok": true, "content": "+10C"}, http.StatusOK
+	default:
+		return map[string]any{"ok": false, "error": "not found"}, http.StatusNotFound
+	}
+}
 func (f *fakeBackend) Reload() error {
 	f.reloads++
 	return f.reloadErr
@@ -123,6 +144,38 @@ func TestAdminShellAndAuth(t *testing.T) {
 	}
 	if code, _ := do(http.MethodGet, "/admin/api/nope"); code != 404 {
 		t.Fatalf("unknown api = %d, want 404", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/mcp/servers"); code != 200 {
+		t.Fatalf("mcp/servers = %d", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/mcp/tools"); code != 200 {
+		t.Fatalf("mcp/tools = %d", code)
+	}
+	postJSON := func(path, payload string) int {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer secret-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := postJSON("/admin/api/mcp/test", `{"name":"unknown"}`); code != 404 {
+		t.Fatalf("unknown tool test = %d, want 404", code)
+	}
+	if code := postJSON("/admin/api/mcp/test", `{"name":"builtin__play_radio"}`); code != 409 {
+		t.Fatalf("session-only tool test = %d, want 409", code)
+	}
+	if code := postJSON("/admin/api/mcp/test", `{"name":"mcp__fs__write_file","confirm":false}`); code != 409 {
+		t.Fatalf("confirm missing tool test = %d, want 409", code)
+	}
+	if code := postJSON("/admin/api/mcp/test", `{"name":"mcp__fs__write_file","confirm":true}`); code != 200 {
+		t.Fatalf("confirm true tool test = %d, want 200", code)
+	}
+	if code := postJSON("/admin/api/mcp/test", `{"name":"builtin__weather"}`); code != 200 {
+		t.Fatalf("weather tool test = %d, want 200", code)
 	}
 }
 
