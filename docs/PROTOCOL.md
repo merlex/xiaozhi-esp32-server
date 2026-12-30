@@ -67,7 +67,7 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 ```json
 {"type":"hello","version":1,"transport":"websocket",
  "audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":60},
- "features":{"aec":false}}
+ "features":{"aec":false,"mcp":true}}
 ```
 
 Сервер → устройство:
@@ -96,6 +96,7 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
   - `start` — сброс аудиосостояний и буферов; `stop` — завершить накопленную реплику (manual/VAD); `detect` — сброс + если есть `text`, запустить реплику с этим текстом.
 - `{"type":"abort"}` — прерывание (см. §3).
 - `{"type":"ping"}` → `pong`.
+- `{"type":"mcp","session_id":"...","payload":{"jsonrpc":"2.0","id":1,"method":"initialize|tools/list|tools/call","params":{...}}}` — JSON-RPC 2.0 запросы MCP устройства (если устройство передало `features.mcp: true` и включены `mcp.enabled` и `mcp.device.enabled`; `tools/list` передаёт `{"withUserTools":false}`). Ответ устройства — `{"type":"mcp","payload":{"jsonrpc":"2.0","id":1,"result":{...}}}`.
 - `{"type":"goodbye"}` — закрыть сессию.
 
 ### Аудио
@@ -107,13 +108,16 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 ## 3. Состояние реплик, abort и barge-in
 
 - `nextTurnID` — монотонный генератор; новая реплика: `nextTurnID++`, `currentTurnID = nextTurnID`.
-- `currentTurnID` — активная реплика (`thinking`/`speaking`), `0` в простое / после abort / завершения.
-- `lastPlayingTurnID` — `turnID` последнего аудиопотока: выставляется, когда первый аудио-чанк реплики готов к отправке; **не сбрасывается** при abort/завершении/простое (аналог `audio_flow_control["sentence_id"]` upstream).
-- Явный `abort` (без `sentence_id` в сообщении):
-  1. если `lastPlayingTurnID != 0 && lastPlayingTurnID != currentTurnID` → поздний abort, игнорируется;
-  2. иначе если `currentTurnID != 0` → отмена активной реплики: `cancel(turnCtx)`, очистка очередей, `tts stop`, `currentTurnID=0`;
-  3. иначе (простой) — игнорируется.
-  - Документированный компромисс upstream: настоящий abort во время `thinking` новой реплики, когда `lastPlayingTurnID` ещё указывает на предыдущую реплику, игнорируется; после первого аудио-чанка новой реплики abort работает.
+- `currentTurnID` — активная реплика (`thinking`/`tool`/`confirm`/`radio`/`speaking`), `0` в простое / после abort / завершения.
+- `lastPlayingTurnID` — `turnID` последнего аудиопотока: выставляется, когда первый аудио-чанк реплики готов к отправке; **не сбрасывается** при abort/завершении/простое.
+- `lateAbortUntil` — окно игнорирования позднего `abort` (`chat.abort_late_window`, по умолчанию `500ms`), выставляется при старте реплики **после ASR barge-in** и сбрасывается при обычном старте и `startConfirmResume`.
+- Явный `abort` (гибридный контракт `Q15=B`):
+  1. если `currentTurnID == 0` → очищается отложенное confirm-состояние (`pending` и его `PlaybackRequest`) **без** отправки `tts stop`;
+  2. если `currentTurnID != 0` и `now < lateAbortUntil && lastPlayingTurnID != 0 && lastPlayingTurnID != currentTurnID` и фаза хода `phaseThinking` → поздний abort игнорируется;
+  3. иначе (вне окна `abort_late_window` либо в фазах `phaseTool`/`phaseConfirm`/`phaseRadio`) → немедленная отмена активной реплики: `cancel(turnCtx)`, `media.Cancel(token)`, очистка очередей, `tts stop`, `currentTurnID=0`.
+- После confirm-паузы (`tts stop`) возобновление хода (`startConfirmResume` для **обеих** веток — согласия и отказа) обязательно отправляет новый `{"type":"tts","state":"start","session_id":"..."}` без повторного `stt`.
+- Для онлайн-радио (`Q14=B`) сервер после TTS-ответа LLM без промежуточного `tts stop` отправляет `tts sentence_start` с названием станции и стримит 60 мс кадры Opus/PCM; `tts stop` отправляется по завершении, ошибке, `max_minutes` или отмене потока.
+- Режим «Hi ESP → тишина → команда» для WHA103 требует прошивки с `CONFIG_WAKE_WORD_DETECTION_IN_SPEAKING=y` и моделью `wn9s_hiesp`. Во время радио прошивка распознаёт фразу локально, сохраняя uplink выключенным; при срабатывании отправляет существующий `abort` с `reason: wake_word_detected`, очищает буфер воспроизведения и переходит к обычному `listen start`. Пользователь произносит команду после popup/индикации Listening. В фазе радио сервер уже отменяет ход по этому abort; `chat.barge_in: none` можно сохранить. Одна настройка `barge_in: asr` не включает микрофон прошивки при playback. Постоянное распознавание «стоп» поверх радио/AEC в этот режим не входят; необходима акустическая проверка на реальной плате.
 - ASR-barge-in (`chat.barge_in: "asr"`, по умолчанию; режим не `manual`): новая распознанная реплика при `currentTurnID != 0` отменяет текущую реплику (очереди, `tts stop`) и запускает новую. В `manual` или `barge_in: "none"` новая реплика во время активной игнорируется.
 - `features.aec` логируется, но в MVP не включает VAD-abort (серверный AEC вне MVP). Поэтому эхо TTS, не распознанное как новая речь, не прерывает ответ.
 

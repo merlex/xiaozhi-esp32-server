@@ -11,13 +11,16 @@ This project is a clean-room, pure-Go (no CGO) rewrite of the [xinnan-tech/xiaoz
 - **Transports:** WebSocket `/xiaozhi/v1/` (`opus` and `pcm` formats) and an embedded MQTT+UDP gateway running in the same process (AES-128-CTR, `nonce`/`connectionId`, sequence filtering, UDP probe v2).
 - **OTA:** `POST /xiaozhi/ota/` returns `websocket{url,token}` or `mqtt{...}` configuration. WebSocket auth uses upstream HMAC tokens (`<base64url(HMAC-SHA256)>.<ts>`); when `mqttudp.signature_key` is set, the MQTT password is `Base64(HMAC-SHA256(key, client_id|username))`. WS and MQTT auth can be toggled independently.
 - **Voice pipeline:** Energy-based VAD (pure Go), speech segmentation, ASR, streaming LLM (OpenAI-compatible SSE), sentence-level TTS, Opus SILK wideband 16 kHz / 60 ms (`pion/opus`, pure Go), or raw PCM. No CGO, ffmpeg, or Python required.
-- **Interruption:** Explicit `abort` from the device and **ASR barge-in** (a new recognized utterance during playback cancels the active reply and starts a new turn; disable with `chat.barge_in: none`, inactive in `manual` mode). Matches the upstream late-`abort` heuristic.
+- **MCP & assistant tools (opt-in via `mcp.enabled: true`):** OpenAI-compatible streaming function calling (`delta.tool_calls`), stdio and Streamable HTTP/SSE MCP clients, per-session xiaozhi device MCP (`type:"mcp"`, `withUserTools: false`), built-in `weather` (Open-Meteo), `news` (RSS/Atom), optional `search` (Tavily via `XIAOZHI_TOOLS_SEARCH_API_KEY`, or Yandex Cloud Search API v2 via `XIAOZHI_TOOLS_SEARCH_API_KEY` + `tools.search.folder_id` / `XIAOZHI_TOOLS_SEARCH_FOLDER_ID`), and online radio (`play_radio`/`stop_media` via RadioBrowser). Security: allowlist (exact or trailing `*`), voice `confirm` with strict full-phrase matching, secret masking for `mcp.servers[].env/headers`, no logging of tool args/results, and SSRF protection inside `DialContext` (`Proxy: nil`).
+- **Online radio (`media.enabled: true`):** Server-side MP3 streaming → 16 kHz mono PCM (960-sample / 60 ms frames) → existing `outQueue`/`audioSender` (Opus SILK WB or WS PCM) inside the open audio channel (works identically on WS and MQTT+UDP, no `notify`/HTTP Ogg endpoint). Note: SILK WB 16 kHz mono is a speech profile; music quality is lower than 48 kHz CELT.
+- **Interruption:** Explicit `abort` from the device and **ASR barge-in** (a new recognized utterance during playback cancels the active reply and starts a new turn; disable with `chat.barge_in: none`, inactive in `manual` mode). Uses the hybrid late-abort window (`chat.abort_late_window`, default `500ms`) after barge-in in `phaseThinking`; outside the window or in tool/confirm/radio phases, `abort` cancels immediately; idle `abort` clears pending confirm without `tts stop`.
+- **Hi ESP during radio (WHA103):** firmware with `CONFIG_WAKE_WORD_DETECTION_IN_SPEAKING=y` detects Hi ESP locally, sends `abort`, discards queued playback, then enables ordinary listening. Give the command after the popup; `chat.barge_in: none` may remain set. This requires the firmware option, does not enable full-duplex ASR/AEC, and needs acoustic validation on the board.
 - **Providers:** LLM — any OpenAI-compatible `/chat/completions` streaming API (DeepSeek, Ollama, OpenRouter, OpenAI, etc.); ASR — OpenAI-compatible HTTP (`/audio/transcriptions`) and FunASR Server WebSocket (upstream protocol); TTS — EdgeTTS (free, online) and OpenAI-compatible (`/audio/speech`, `response_format: pcm`).
 - **Dialogue memory:** Per-device JSONL history (`data/devices/<device>/history.jsonl`), sliding window by message/character count, and device registry.
 - **Built-in admin UI:** `/admin/` (HTML + JSON API protected by a Bearer token) — status, RSS, goroutines, stage metrics, active sessions, registered devices, secret-masked config, provider connectivity test, and hot-reload for safe settings.
 - **Observability:** Structured `slog` logging, per-stage timings, and error/drop counters.
 
-Out of scope for MVP (Phase 2, see plan): local ASR/TTS models, server-side AEC and instant VAD-abort, MCP/IoT tools, vision, RAG, voiceprint, voice cloning, device-to-device calls, CELT 48 kHz / 20 ms, and Java/Vue management console.
+Out of scope for MVP (Phase 2, see plan): local ASR/TTS models, server-side AEC and instant VAD-abort, vision, RAG, voiceprint, voice cloning, device-to-device calls, CELT 48 kHz / 20 ms, local/online music catalogs, `notify`/idle push notifications, external MCP endpoint, and Java/Vue management console.
 
 ## Quick Start
 
@@ -84,6 +87,12 @@ Before synthesis every sentence is cleaned with `dialog.CleanForTTS`: emoji, mar
 
 See [`configs/config.example.yaml`](configs/config.example.yaml) for the full list of annotated options.
 
+When functions are available and the last input is a user message, the OpenAI
+client adds a request-local reminder to execute actions through tool calls and
+ground success claims in tool results. It is not stored in dialogue history or
+added after tool results. This reduces imitation of old unverified action claims;
+tool selection still depends on the model and is not guaranteed by the reminder.
+
 ### MQTT+UDP
 
 ```yaml
@@ -106,8 +115,8 @@ When `mqttudp` is enabled, OTA returns an `mqtt` block (`endpoint`, `client_id`,
 
 Set `admin.enabled: true` and configure `admin.token` (or the `XIAOZHI_ADMIN_TOKEN` env var). Open `http://<server>:8003/admin/` and enter the token — it is stored in `sessionStorage` and sent only via `Authorization: Bearer` to `/admin/api/*`.
 
-API endpoints: `GET /admin/api/status`, `/devices`, `/sessions`, `/config`; `POST /admin/api/providers/test`, `/reload`.
-Hot-reload (no restart): `chat.system_prompt`, `chat` timeouts, `chat.clean_tts_text`, history limits, `chat.barge_in`, and `log.level` apply to new sessions; existing sessions keep their config snapshot. Providers, ports, transports, and secrets require a restart.
+API endpoints: `GET /admin/api/status`, `/devices`, `/sessions`, `/config`, `/mcp/servers`, `/mcp/tools`; `POST /admin/api/providers/test`, `/mcp/test`, `/reload`.
+Hot-reload (no restart): `chat.system_prompt`, `chat` timeouts, `chat.abort_late_window`, `chat.clean_tts_text`, history limits, `chat.barge_in`, `mcp`/`tools`/`media` config snapshots, and `log.level` apply to new sessions; existing sessions keep their config snapshot via reference-counted `runtime.Provider.Acquire()`. Ports, transports, and listeners require a restart.
 
 ## Deploying to Raspberry Pi
 

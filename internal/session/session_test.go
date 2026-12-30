@@ -172,27 +172,49 @@ func (f *fakeASR) callCount() int {
 type fakeLLM struct {
 	mu    sync.Mutex
 	calls int
-	fn    func(ctx context.Context, msgs []llm.Message, onDelta func(string)) (string, error)
+	fn    func(ctx context.Context, msgs []llm.Message, onDelta func(string)) (llm.StreamResult, error)
+	fnT   func(ctx context.Context, msgs []llm.Message, tools []llm.ToolDef, onDelta func(string)) (llm.StreamResult, error)
 	last  []llm.Message
 }
 
-func (f *fakeLLM) Stream(ctx context.Context, msgs []llm.Message, onDelta func(string)) (string, error) {
+func (f *fakeLLM) Stream(ctx context.Context, msgs []llm.Message, tools []llm.ToolDef, onDelta func(string)) (llm.StreamResult, error) {
 	f.mu.Lock()
 	f.calls++
 	fn := f.fn
+	fnT := f.fnT
 	f.last = append([]llm.Message(nil), msgs...)
 	f.mu.Unlock()
+	if fnT != nil {
+		return fnT(ctx, msgs, tools, onDelta)
+	}
 	if fn != nil {
 		return fn(ctx, msgs, onDelta)
 	}
-	onDelta("Hello there. ")
-	onDelta("How are you?")
-	return "Hello there. How are you?", nil
+	if onDelta != nil {
+		onDelta("Hello there. ")
+		onDelta("How are you?")
+	}
+	return llm.StreamResult{Content: "Hello there. How are you?"}, nil
 }
 
 func (f *fakeLLM) set(fn func(ctx context.Context, msgs []llm.Message, onDelta func(string)) (string, error)) {
 	f.mu.Lock()
-	f.fn = fn
+	f.fnT = nil
+	if fn == nil {
+		f.fn = nil
+	} else {
+		f.fn = func(ctx context.Context, msgs []llm.Message, onDelta func(string)) (llm.StreamResult, error) {
+			s, err := fn(ctx, msgs, onDelta)
+			return llm.StreamResult{Content: s}, err
+		}
+	}
+	f.mu.Unlock()
+}
+
+func (f *fakeLLM) setWithTools(fn func(ctx context.Context, msgs []llm.Message, tools []llm.ToolDef, onDelta func(string)) (llm.StreamResult, error)) {
+	f.mu.Lock()
+	f.fn = nil
+	f.fnT = fn
 	f.mu.Unlock()
 }
 

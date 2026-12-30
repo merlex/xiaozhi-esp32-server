@@ -35,6 +35,21 @@
   <section class="card"><h2>Устройства</h2><pre id="devices">—</pre></section>
   <section class="card"><h2>Конфиг (секреты скрыты)</h2><pre id="config">—</pre></section>
   <section class="card"><h2>Провайдеры</h2><pre id="providers">—</pre></section>
+  <section class="card">
+    <h2>MCP серверы</h2>
+    <table id="mcp-servers" style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th align="left">Имя</th><th align="left">Транспорт</th><th align="left">Статус</th><th align="right">Tools</th><th align="left">Ошибка</th></tr></thead><tbody></tbody></table>
+  </section>
+  <section class="card">
+    <h2>MCP инструменты</h2>
+    <table id="mcp-tools" style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th align="left">Имя</th><th align="left">Источник</th><th align="left">Confirm</th><th align="left">Session</th></tr></thead><tbody></tbody></table>
+    <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+      <input id="mcp-tool-name" type="text" placeholder="builtin__weather" style="padding:5px;border-radius:6px;border:1px solid #333;background:#0f1419;color:#e6e6e6">
+      <input id="mcp-tool-args" type="text" value="{}" style="padding:5px;border-radius:6px;border:1px solid #333;background:#0f1419;color:#e6e6e6;min-width:160px">
+      <label style="font-size:12px"><input id="mcp-tool-confirm" type="checkbox"> confirm</label>
+      <button id="mcp-tool-test" class="secondary">Тест</button>
+    </div>
+    <pre id="mcp-test-out" style="margin-top:8px">—</pre>
+  </section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -42,31 +57,45 @@ const KEY = 'xiaozhi_admin_token';
 
 function token(){ return sessionStorage.getItem(KEY) || ''; }
 
-async function api(path, method='GET'){
-  const res = await fetch(path, {
+async function api(path, method='GET', body=null){
+  const opts = {
     method,
     headers: { 'Authorization': 'Bearer ' + token() }
-  });
+  };
+  if(body !== null){
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
   if(!res.ok){
-    let body = '';
-    try { body = await res.text(); } catch(e){}
-    throw new Error(res.status + ' ' + body);
+    let text = '';
+    try { text = await res.text(); } catch(e){}
+    throw new Error(res.status + ' ' + text);
   }
   return res.json();
 }
+
+function esc(v){ return String(v ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
 
 async function load(){
   if(!token()){ $('msg').textContent = 'Введите токен'; return; }
   $('msg').textContent = '';
   try{
-    const [s, se, d, c] = await Promise.all([
+    const [s, se, d, c, ms, mt] = await Promise.all([
       api('/admin/api/status'), api('/admin/api/sessions'),
-      api('/admin/api/devices'), api('/admin/api/config')
+      api('/admin/api/devices'), api('/admin/api/config'),
+      api('/admin/api/mcp/servers'), api('/admin/api/mcp/tools')
     ]);
     $('status').textContent = JSON.stringify(s, null, 2);
     $('sessions').textContent = JSON.stringify(se, null, 2);
     $('devices').textContent = JSON.stringify(d, null, 2);
     $('config').textContent = JSON.stringify(c, null, 2);
+    $('mcp-servers').querySelector('tbody').innerHTML = (ms || []).map(x =>
+      `<tr><td>${esc(x.name)}</td><td>${esc(x.transport)}</td><td>${esc(x.status)}</td><td align="right">${esc(x.tool_count)}</td><td>${esc(x.error)}</td></tr>`
+    ).join('');
+    $('mcp-tools').querySelector('tbody').innerHTML = (mt || []).map(x =>
+      `<tr><td>${esc(x.name)}</td><td>${esc(x.provider)}</td><td>${x.confirm ? 'yes' : 'no'}</td><td>${x.session_only ? 'yes' : 'no'}</td></tr>`
+    ).join('');
   }catch(e){ $('msg').textContent = String(e); }
 }
 
@@ -89,6 +118,18 @@ $('test').onclick = async () => {
     const r = await api('/admin/api/providers/test', 'POST');
     $('providers').textContent = JSON.stringify(r, null, 2);
   }catch(e){ $('providers').textContent = String(e); }
+};
+$('mcp-tool-test').onclick = async () => {
+  $('mcp-test-out').textContent = 'Выполняю...';
+  try{
+    const args = JSON.parse($('mcp-tool-args').value || '{}');
+    const r = await api('/admin/api/mcp/test', 'POST', {
+      name: $('mcp-tool-name').value.trim(),
+      arguments: args,
+      confirm: $('mcp-tool-confirm').checked
+    });
+    $('mcp-test-out').textContent = JSON.stringify(r, null, 2);
+  }catch(e){ $('mcp-test-out').textContent = String(e); }
 };
 load();
 </script>

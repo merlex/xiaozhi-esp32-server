@@ -41,9 +41,11 @@ func (f *wsFakeASR) Transcribe(context.Context, []int16, int) (string, error) {
 
 type wsFakeLLM struct{}
 
-func (wsFakeLLM) Stream(ctx context.Context, _ []llm.Message, onDelta func(string)) (string, error) {
-	onDelta("Hi there. Nice to meet you!")
-	return "Hi there. Nice to meet you!", nil
+func (wsFakeLLM) Stream(ctx context.Context, _ []llm.Message, _ []llm.ToolDef, onDelta func(string)) (llm.StreamResult, error) {
+	if onDelta != nil {
+		onDelta("Hi there. Nice to meet you!")
+	}
+	return llm.StreamResult{Content: "Hi there. Nice to meet you!"}, nil
 }
 
 type wsFakeTTS struct{}

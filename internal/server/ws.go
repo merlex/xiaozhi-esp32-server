@@ -97,7 +97,13 @@ func headerOrQuery(r *http.Request, name string) string {
 }
 
 func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
-	deps := w.prov.Get()
+	deps, releaseDeps := w.prov.Acquire()
+	released := false
+	defer func() {
+		if !released {
+			releaseDeps()
+		}
+	}()
 	cfg := deps.Cfg
 	deviceID := headerOrQuery(r, "device-id")
 	clientID := headerOrQuery(r, "client-id")
@@ -149,12 +155,15 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 		ASR:      deps.ASR,
 		LLM:      deps.LLM,
 		TTS:      deps.TTS,
+		Tools:    deps.Tools,
 		History:  deps.History,
 		Registry: deps.Sessions,
 		Metrics:  deps.Metrics,
 		Logger:   w.logger,
+		OnClose:  func(string) { releaseDeps() },
 	}
 	sess := session.New(opts)
+	released = true
 	deps.Sessions.Add(sid, deviceID, "websocket")
 	deps.Devices.Touch(deviceID, r.RemoteAddr)
 

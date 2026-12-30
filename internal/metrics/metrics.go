@@ -18,12 +18,17 @@ type stageStat struct {
 
 // Metrics holds process-wide counters and per-stage timings.
 type Metrics struct {
-	Start          time.Time
-	ActiveSessions atomic.Int64
-	TotalSessions  atomic.Uint64
-	Turns          atomic.Uint64
-	DroppedFrames  atomic.Uint64
-	Errors         atomic.Uint64
+	Start             time.Time
+	ActiveSessions    atomic.Int64
+	TotalSessions     atomic.Uint64
+	Turns             atomic.Uint64
+	DroppedFrames     atomic.Uint64
+	Errors            atomic.Uint64
+	ToolCalls         atomic.Uint64
+	ToolErrors        atomic.Uint64
+	ToolRounds        atomic.Uint64
+	MediaStreams      atomic.Uint64
+	LLMBudgetExceeded atomic.Uint64
 
 	mu     sync.Mutex
 	stages map[string]*stageStat
@@ -71,17 +76,22 @@ func (m *Metrics) Snapshot() map[string]any {
 	}
 	m.mu.Unlock()
 	return map[string]any{
-		"uptime_sec":      time.Since(m.Start).Seconds(),
-		"goroutines":      runtime.NumGoroutine(),
-		"rss_bytes":       rssBytes(),
-		"heap_alloc":      ms.HeapAlloc,
-		"heap_sys":        ms.HeapSys,
-		"active_sessions": m.ActiveSessions.Load(),
-		"total_sessions":  m.TotalSessions.Load(),
-		"turns":           m.Turns.Load(),
-		"dropped_frames":  m.DroppedFrames.Load(),
-		"errors":          m.Errors.Load(),
-		"stages":          stages,
+		"uptime_sec":          time.Since(m.Start).Seconds(),
+		"goroutines":          runtime.NumGoroutine(),
+		"rss_bytes":           rssBytes(),
+		"heap_alloc":          ms.HeapAlloc,
+		"heap_sys":            ms.HeapSys,
+		"active_sessions":     m.ActiveSessions.Load(),
+		"total_sessions":      m.TotalSessions.Load(),
+		"turns":               m.Turns.Load(),
+		"dropped_frames":      m.DroppedFrames.Load(),
+		"errors":              m.Errors.Load(),
+		"tool_calls":          m.ToolCalls.Load(),
+		"tool_errors":         m.ToolErrors.Load(),
+		"tool_rounds":         m.ToolRounds.Load(),
+		"media_streams":       m.MediaStreams.Load(),
+		"llm_budget_exceeded": m.LLMBudgetExceeded.Load(),
+		"stages":              stages,
 	}
 }
 

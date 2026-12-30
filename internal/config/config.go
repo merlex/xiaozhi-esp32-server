@@ -55,6 +55,9 @@ type Config struct {
 	ASR     ASRConfig     `yaml:"asr"`
 	LLM     LLMConfig     `yaml:"llm"`
 	TTS     TTSConfig     `yaml:"tts"`
+	MCP     MCPConfig     `yaml:"mcp"`
+	Tools   ToolsConfig   `yaml:"tools"`
+	Media   MediaConfig   `yaml:"media"`
 	MQTTUDP MQTTUDPConfig `yaml:"mqttudp"`
 	Log     LogConfig     `yaml:"log"`
 }
@@ -88,6 +91,7 @@ type ChatConfig struct {
 	SystemPrompt       string   `yaml:"system_prompt"`
 	CleanTTSText       bool     `yaml:"clean_tts_text"` // strip emoji/markdown/stage directions before TTS and in assistant history
 	BargeIn            string   `yaml:"barge_in"`       // asr | none
+	AbortLateWindow    Duration `yaml:"abort_late_window"`
 	IdleTimeout        Duration `yaml:"idle_timeout"`
 	ASRTimeout         Duration `yaml:"asr_timeout"`
 	LLMTimeout         Duration `yaml:"llm_timeout"`
@@ -192,6 +196,65 @@ type UDPProbeConfig struct {
 	Enabled bool `yaml:"enabled"`
 }
 
+type MCPConfig struct {
+	Enabled        bool              `yaml:"enabled"`
+	MaxRounds      int               `yaml:"max_rounds"`
+	ToolTimeout    Duration          `yaml:"tool_timeout"`
+	ConfirmTimeout Duration          `yaml:"confirm_timeout"`
+	ResultMaxBytes int               `yaml:"result_max_bytes"`
+	AllowedTools   []string          `yaml:"allowed_tools"`
+	ConfirmTools   []string          `yaml:"confirm_tools"`
+	Device         MCPDeviceConfig   `yaml:"device"`
+	Servers        []MCPServerConfig `yaml:"servers"`
+}
+
+type MCPDeviceConfig struct {
+	Enabled bool     `yaml:"enabled"`
+	Timeout Duration `yaml:"timeout"`
+}
+
+type MCPServerConfig struct {
+	Name         string            `yaml:"name"`
+	Transport    string            `yaml:"transport"` // stdio | http
+	Command      string            `yaml:"command"`
+	Args         []string          `yaml:"args"`
+	Env          map[string]string `yaml:"env"`
+	Cwd          string            `yaml:"cwd"`
+	URL          string            `yaml:"url"`
+	Headers      map[string]string `yaml:"headers"`
+	Enabled      bool              `yaml:"enabled"`
+	ConfirmTools []string          `yaml:"confirm_tools"`
+}
+
+type ToolsConfig struct {
+	Weather WeatherToolConfig `yaml:"weather"`
+	News    NewsToolConfig    `yaml:"news"`
+	Search  SearchToolConfig  `yaml:"search"`
+}
+
+type WeatherToolConfig struct {
+	DefaultCity string `yaml:"default_city"`
+}
+
+type NewsToolConfig struct {
+	Feeds    []string `yaml:"feeds"`
+	MaxItems int      `yaml:"max_items"`
+}
+
+type SearchToolConfig struct {
+	Provider string `yaml:"provider"`  // "" | tavily | yandex
+	APIKey   string `yaml:"api_key"`   // or XIAOZHI_TOOLS_SEARCH_API_KEY
+	FolderID string `yaml:"folder_id"` // required for yandex Search API v2 (or XIAOZHI_TOOLS_SEARCH_FOLDER_ID)
+	BaseURL  string `yaml:"base_url"`
+}
+
+type MediaConfig struct {
+	Enabled             bool     `yaml:"enabled"`
+	MaxMinutes          int      `yaml:"max_minutes"`
+	StreamTimeout       Duration `yaml:"stream_timeout"`
+	AllowPrivateStreams bool     `yaml:"allow_private_streams"`
+}
+
 type LogConfig struct {
 	Level  string `yaml:"level"`
 	Format string `yaml:"format"` // text | json
@@ -210,6 +273,7 @@ func Default() *Config {
 			SystemPrompt:       "You are a friendly voice assistant. Reply briefly (1-2 sentences) in the user's language using plain speakable text only: no emojis, markdown, lists, asterisks, or action/emotion notes in parentheses. Never say you are a text model. If the question is unclear, ask a short clarifying question.",
 			CleanTTSText:       true,
 			BargeIn:            "asr",
+			AbortLateWindow:    Duration(500 * time.Millisecond),
 			IdleTimeout:        Duration(120 * time.Second),
 			ASRTimeout:         Duration(30 * time.Second),
 			LLMTimeout:         Duration(60 * time.Second),
@@ -273,6 +337,32 @@ func Default() *Config {
 				Timeout:        Duration(30 * time.Second),
 			},
 		},
+		MCP: MCPConfig{
+			Enabled:        false,
+			MaxRounds:      4,
+			ToolTimeout:    Duration(10 * time.Second),
+			ConfirmTimeout: Duration(60 * time.Second),
+			ResultMaxBytes: 4096,
+			Device: MCPDeviceConfig{
+				Enabled: true,
+				Timeout: Duration(5 * time.Second),
+			},
+		},
+		Tools: ToolsConfig{
+			Weather: WeatherToolConfig{
+				DefaultCity: "Москва",
+			},
+			News: NewsToolConfig{
+				Feeds:    []string{"https://lenta.ru/rss/news", "https://habr.com/ru/rss/news/"},
+				MaxItems: 5,
+			},
+		},
+		Media: MediaConfig{
+			Enabled:             false,
+			MaxMinutes:          30,
+			StreamTimeout:       Duration(10 * time.Second),
+			AllowPrivateStreams: false,
+		},
 		MQTTUDP: MQTTUDPConfig{
 			MQTTListen:       "0.0.0.0:1883",
 			MQTTExternalHost: "127.0.0.1",
@@ -317,6 +407,8 @@ func applyEnv(c *Config) {
 	set(&c.ASR.OpenAIHTTP.Language, "XIAOZHI_ASR_LANGUAGE")
 	set(&c.LLM.OpenAI.APIKey, "XIAOZHI_LLM_API_KEY")
 	set(&c.TTS.OpenAI.APIKey, "XIAOZHI_TTS_API_KEY")
+	set(&c.Tools.Search.APIKey, "XIAOZHI_TOOLS_SEARCH_API_KEY")
+	set(&c.Tools.Search.FolderID, "XIAOZHI_TOOLS_SEARCH_FOLDER_ID")
 	set(&c.MQTTUDP.SignatureKey, "XIAOZHI_MQTT_SIGNATURE_KEY")
 	set(&c.Admin.Token, "XIAOZHI_ADMIN_TOKEN")
 }
@@ -334,6 +426,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Chat.BargeIn != "asr" && c.Chat.BargeIn != "none" {
 		return fmt.Errorf("chat.barge_in must be \"asr\" or \"none\", got %q", c.Chat.BargeIn)
+	}
+	if c.Chat.AbortLateWindow.D() < 0 {
+		return fmt.Errorf("chat.abort_late_window must be non-negative")
 	}
 	if c.Chat.IdleTimeout.D() < 0 || c.Chat.ASRTimeout.D() < 0 || c.Chat.LLMTimeout.D() < 0 || c.Chat.TTSTimeout.D() < 0 {
 		return fmt.Errorf("chat timeouts must be non-negative")
@@ -413,6 +508,73 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	if c.MCP.MaxRounds < 1 {
+		return fmt.Errorf("mcp.max_rounds must be >= 1")
+	}
+	if c.MCP.ToolTimeout.D() <= 0 {
+		return fmt.Errorf("mcp.tool_timeout must be > 0")
+	}
+	if c.MCP.ConfirmTimeout.D() <= 0 {
+		return fmt.Errorf("mcp.confirm_timeout must be > 0")
+	}
+	if c.MCP.ResultMaxBytes < 1 {
+		return fmt.Errorf("mcp.result_max_bytes must be >= 1")
+	}
+	if c.MCP.Device.Timeout.D() <= 0 {
+		return fmt.Errorf("mcp.device.timeout must be > 0")
+	}
+	seenServers := make(map[string]struct{}, len(c.MCP.Servers))
+	for i := range c.MCP.Servers {
+		s := &c.MCP.Servers[i]
+		s.Name = strings.TrimSpace(s.Name)
+		s.Transport = strings.ToLower(strings.TrimSpace(s.Transport))
+		if s.Name == "" {
+			return fmt.Errorf("mcp.servers[%d].name is required", i)
+		}
+		if _, dup := seenServers[s.Name]; dup {
+			return fmt.Errorf("duplicate mcp server name %q", s.Name)
+		}
+		seenServers[s.Name] = struct{}{}
+		switch s.Transport {
+		case "stdio":
+			if strings.TrimSpace(s.Command) == "" {
+				return fmt.Errorf("mcp.servers[%s].command is required for stdio transport", s.Name)
+			}
+		case "http":
+			if strings.TrimSpace(s.URL) == "" {
+				return fmt.Errorf("mcp.servers[%s].url is required for http transport", s.Name)
+			}
+		default:
+			return fmt.Errorf("mcp.servers[%s].transport must be \"stdio\" or \"http\", got %q", s.Name, s.Transport)
+		}
+	}
+	if c.Tools.News.MaxItems < 1 {
+		return fmt.Errorf("tools.news.max_items must be >= 1")
+	}
+	c.Tools.Search.Provider = strings.ToLower(strings.TrimSpace(c.Tools.Search.Provider))
+	switch c.Tools.Search.Provider {
+	case "", "tavily":
+	case "yandex":
+		if strings.TrimSpace(c.Tools.Search.APIKey) == "" {
+			return fmt.Errorf("tools.search.api_key is required when tools.search.provider is \"yandex\"")
+		}
+		if strings.TrimSpace(c.Tools.Search.FolderID) == "" {
+			return fmt.Errorf("tools.search.folder_id is required when tools.search.provider is \"yandex\"")
+		}
+	default:
+		return fmt.Errorf("tools.search.provider must be \"\", \"tavily\" or \"yandex\", got %q", c.Tools.Search.Provider)
+	}
+	if c.Media.MaxMinutes < 0 || c.Media.StreamTimeout.D() < 0 {
+		return fmt.Errorf("media limits must be non-negative")
+	}
+	if c.Media.Enabled {
+		if c.Media.MaxMinutes <= 0 {
+			return fmt.Errorf("media.max_minutes must be > 0 when media.enabled is true")
+		}
+		if c.Media.StreamTimeout.D() <= 0 {
+			return fmt.Errorf("media.stream_timeout must be > 0 when media.enabled is true")
+		}
+	}
 	if c.MQTTUDP.Enabled {
 		for name, addr := range map[string]string{"mqttudp.mqtt_listen": c.MQTTUDP.MQTTListen, "mqttudp.udp_listen": c.MQTTUDP.UDPListen} {
 			if _, _, err := net.SplitHostPort(addr); err != nil {
@@ -446,13 +608,46 @@ func maskMap(m map[string]any) {
 		lk := strings.ToLower(k)
 		isSecret := strings.Contains(lk, "secret") || strings.Contains(lk, "token") ||
 			strings.Contains(lk, "api_key") || strings.Contains(lk, "signature_key") || strings.Contains(lk, "password")
+		maskAllValues := lk == "env" || lk == "headers"
 		switch tv := v.(type) {
 		case map[string]any:
-			maskMap(tv)
+			if maskAllValues {
+				maskAllStrings(tv)
+			} else {
+				maskMap(tv)
+			}
+		case []any:
+			maskSlice(tv)
 		case string:
 			if isSecret && tv != "" {
 				m[k] = "***"
 			}
+		}
+	}
+}
+
+func maskAllStrings(m map[string]any) {
+	for k, v := range m {
+		switch tv := v.(type) {
+		case map[string]any:
+			maskAllStrings(tv)
+		case []any:
+			maskSlice(tv)
+		case string:
+			if tv != "" {
+				m[k] = "***"
+			}
+		}
+	}
+}
+
+func maskSlice(s []any) {
+	for _, elem := range s {
+		switch tv := elem.(type) {
+		case map[string]any:
+			maskMap(tv)
+		case []any:
+			maskSlice(tv)
 		}
 	}
 }
