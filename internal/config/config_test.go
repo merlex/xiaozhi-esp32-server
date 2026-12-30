@@ -211,3 +211,20 @@ func TestTTSFallbackProviderConfig(t *testing.T) {
 		t.Fatalf("default fallback_provider = %q, want empty", cfg2.TTS.FallbackProvider)
 	}
 }
+
+func TestCleanTTSTextConfig(t *testing.T) {
+	cfg, err := Load(writeTemp(t, "admin:\n  enabled: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Chat.CleanTTSText {
+		t.Fatal("clean_tts_text must default to true")
+	}
+	cfg2, err := Load(writeTemp(t, "chat:\n  clean_tts_text: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.Chat.CleanTTSText {
+		t.Fatal("clean_tts_text: false was not applied")
+	}
+}

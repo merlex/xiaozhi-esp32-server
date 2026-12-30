@@ -695,9 +695,19 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, msgs []llm.Message
 		if sentence == "" {
 			continue
 		}
+		// Strip emoji, markdown and stage directions before synthesis and display
+		// (disable with chat.clean_tts_text: false).
+		speakText := sentence
+		if s.cfg.Chat.CleanTTSText {
+			speakText = dialog.CleanForTTS(sentence)
+		}
+		if speakText == "" {
+			s.logger.Debug("skipping non-speakable sentence", "session_id", s.opts.SessionID, "turn", turnID)
+			continue
+		}
 		tctx, cancel := context.WithTimeout(ctx, ttsTimeout)
 		start := time.Now()
-		res, err := s.opts.TTS.Synthesize(tctx, sentence)
+		res, err := s.opts.TTS.Synthesize(tctx, speakText)
 		cancel()
 		if s.opts.Metrics != nil {
 			s.opts.Metrics.Observe("tts", time.Since(start))
@@ -737,7 +747,7 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, msgs []llm.Message
 			}
 			audioStarted = true
 		}
-		_ = s.sendJSON(protocol.TTSMessage{Type: "tts", State: "sentence_start", SessionID: s.opts.SessionID, Text: sentence})
+		_ = s.sendJSON(protocol.TTSMessage{Type: "tts", State: "sentence_start", SessionID: s.opts.SessionID, Text: speakText})
 		for i := 0; i+protocol.SamplesPerFrame <= len(pcm); i += protocol.SamplesPerFrame {
 			if ctx.Err() != nil {
 				break
@@ -801,10 +811,16 @@ func (s *Session) handleTurnFinished(turnID uint64, text string) {
 		return
 	}
 	_ = s.sendJSON(protocol.TTSMessage{Type: "tts", State: "stop", SessionID: s.opts.SessionID})
-	if text != "" {
-		s.history = append(s.history, dialog.Message{Role: "assistant", Content: text, TS: time.Now().UnixMilli()})
+	// Keep the dialogue history speakable too: emoji/markdown would otherwise
+	// bias the LLM toward the same style in later turns.
+	reply := text
+	if s.cfg.Chat.CleanTTSText {
+		reply = dialog.CleanForTTS(text)
+	}
+	if reply != "" {
+		s.history = append(s.history, dialog.Message{Role: "assistant", Content: reply, TS: time.Now().UnixMilli()})
 		if s.opts.History != nil {
-			msg := dialog.Message{Role: "assistant", Content: text, TS: time.Now().UnixMilli()}
+			msg := dialog.Message{Role: "assistant", Content: reply, TS: time.Now().UnixMilli()}
 			deviceID := s.opts.DeviceID
 			go func() {
 				if err := s.opts.History.Append(deviceID, msg); err != nil {

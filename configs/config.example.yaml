@@ -25,8 +25,9 @@ log:
   format: "text"                 # text | json
 
 chat:
-  system_prompt: "You are a helpful voice assistant. Answer briefly and naturally."
+  system_prompt: "You are a friendly voice assistant. Reply briefly (1-2 sentences) in the user's language using plain speakable text only: no emojis, markdown, lists, asterisks, or action/emotion notes in parentheses. Never say you are a text model. If the question is unclear, ask a short clarifying question."
   barge_in: "asr"                # asr (default: new recognized utterance interrupts playback) | none
+  clean_tts_text: true           # strip emoji, markdown and stage directions before TTS and in assistant history; false = pass text as is
   idle_timeout: "120s"           # close idle sessions after this period (0 = disabled)
   asr_timeout: "30s"
   llm_timeout: "60s"

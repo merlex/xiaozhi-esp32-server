@@ -36,9 +36,9 @@ cmd/xiaozhi-go ── internal/app
 4. `startTurn`: `nextTurnID++`, `currentTurnID=turnID`, `turnCtx=WithCancel(connCtx)`, запись user-реплики в историю, `stt`, `tts start` (прошивка переходит в состояние speaking и только после этого принимает аудио-кадры), запуск `runTurn` (горутина).
 5. `runTurn`:
    - горутина LLM: `llm.Stream(turnCtx, msgs, onDelta)` → `dialog.Splitter` → предложения в канал (буфер 16);
-   - для каждого предложения: `tts.Synthesize` (таймаут) → ресемплинг в 16 кГц → нарезка/паддинг до 960 сэмплов → Opus (`EncodeSILK` WB) или PCM (1920 Б) → `tts sentence_start` → кадры в `outQueue` (буфер 32, backpressure);
+   - для каждого предложения: `dialog.CleanForTTS` при `chat.clean_tts_text` (по умолчанию `true`; удаление эмодзи, markdown, маркеров списков, `*ремарок*` и коротких описаний действий в скобках; пустые после очистки предложения пропускаются; при `false` текст идёт в TTS без изменений) → `tts.Synthesize` (таймаут) → ресемплинг в 16 кГц → нарезка/паддинг до 960 сэмплов → Opus (`EncodeSILK` WB) или PCM (1920 Б) → `tts sentence_start` (текст после очистки) → кадры в `outQueue` (буфер 32, backpressure);
    - при первом кадре — событие `evAudioStarted` (event loop выставляет `lastPlayingTurnID` и state=speaking);
-   - после закрытия канала предложений — ожидание отправки/дропа всех кадров (`audioWG`), затем `evTurnFinished` (только если `turnID == currentTurnID`): `tts stop`, запись assistant-реплики, `currentTurnID=0`.
+   - после закрытия канала предложений — ожидание отправки/дропа всех кадров (`audioWG`), затем `evTurnFinished` (только если `turnID == currentTurnID`): `tts stop`, запись assistant-реплики в историю (очищенной через `CleanForTTS` при `chat.clean_tts_text`), `currentTurnID=0`.
 6. `audioSender` (горутина на сессию): отправляет кадры с темпом 60 мс (первые 2 — бурст), перед отправкой проверяет `frame.turnID == currentTurnID`, иначе дропает и вызывает `done()`.
 7. `abortCurrent`: `turnCancel()`, `currentTurnID=0`, дренаж `outQueue` (с вызовом `done`), `tts stop`. `lastPlayingTurnID` не сбрасывается — см. правила abort в `docs/PROTOCOL.md` §3.
 

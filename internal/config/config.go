@@ -86,7 +86,8 @@ func (a AuthConfig) HasAllowedDevice(deviceID string) bool {
 
 type ChatConfig struct {
 	SystemPrompt       string   `yaml:"system_prompt"`
-	BargeIn            string   `yaml:"barge_in"` // asr | none
+	CleanTTSText       bool     `yaml:"clean_tts_text"` // strip emoji/markdown/stage directions before TTS and in assistant history
+	BargeIn            string   `yaml:"barge_in"`       // asr | none
 	IdleTimeout        Duration `yaml:"idle_timeout"`
 	ASRTimeout         Duration `yaml:"asr_timeout"`
 	LLMTimeout         Duration `yaml:"llm_timeout"`
@@ -206,7 +207,8 @@ func Default() *Config {
 			Auth:           AuthConfig{ExpireSeconds: 2592000},
 		},
 		Chat: ChatConfig{
-			SystemPrompt:       "You are a helpful voice assistant. Answer briefly and naturally.",
+			SystemPrompt:       "You are a friendly voice assistant. Reply briefly (1-2 sentences) in the user's language using plain speakable text only: no emojis, markdown, lists, asterisks, or action/emotion notes in parentheses. Never say you are a text model. If the question is unclear, ask a short clarifying question.",
+			CleanTTSText:       true,
 			BargeIn:            "asr",
 			IdleTimeout:        Duration(120 * time.Second),
 			ASRTimeout:         Duration(30 * time.Second),

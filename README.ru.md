@@ -80,6 +80,8 @@ EdgeTTS — бесплатный онлайн-провайдер. Так как 
 
 Если задать `tts.fallback_provider: openai` (и настроить секцию `tts.openai`), то после исчерпания ретраев Edge то же предложение синтезируется OpenAI-совместимым TTS (`/audio/speech`); если не получится и он — предложение пропускается с предупреждением. Время ожидания слота и вызовы fallback видны в `/admin/api/status` как метрики этапов `edge_tts_semaphore_wait` и `tts_fallback`.
 
+Перед синтезом каждое предложение очищается `dialog.CleanForTTS`: удаляются эмодзи, markdown-разметка, маркеры списков, ремарки в `*звёздочках*` и короткие описания действий/эмоций в скобках вроде `(улыбается)` / `(smiles)`; предложения без произносимого текста пропускаются. Очищенный текст идёт в `tts sentence_start` и сохраняется как ответ ассистента в истории диалога, чтобы модель не копировала эмодзи/markdown. Очистка включена по умолчанию и отключается `chat.clean_tts_text: false` (тогда текст модели уходит в TTS и историю без изменений). В `chat.system_prompt` явно просите обычный текст для озвучивания (см. `configs/config.example.yaml`).
+
 Полный список параметров с комментариями — в [`configs/config.example.yaml`](configs/config.example.yaml).
 
 ### MQTT+UDP
@@ -105,7 +107,7 @@ mqttudp:
 Включите `admin.enabled: true` и задайте `admin.token` (или env `XIAOZHI_ADMIN_TOKEN`). Откройте `http://<сервер>:8003/admin/`, введите токен — он хранится в `sessionStorage` и передаётся только в `Authorization: Bearer` к `/admin/api/*`.
 
 API: `GET /admin/api/status`, `/devices`, `/sessions`, `/config`; `POST /admin/api/providers/test`, `/reload`.
-Hot-reload (без рестарта): `chat.system_prompt`, таймауты `chat`, лимиты истории, `chat.barge_in`, `log.level` — применяются к новым сессиям; активные сессии продолжают со своим снапшотом. Провайдеры/порты/транспорты/секреты требуют рестарта.
+Hot-reload (без рестарта): `chat.system_prompt`, таймауты `chat`, `chat.clean_tts_text`, лимиты истории, `chat.barge_in`, `log.level` — применяются к новым сессиям; активные сессии продолжают со своим снапшотом. Провайдеры/порты/транспорты/секреты требуют рестарта.
 
 ## Деплой на Raspberry Pi
 

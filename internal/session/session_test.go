@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -241,6 +242,14 @@ func (f *fakeTTS) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
+}
+
+func (f *fakeTTS) textsCopy() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.texts))
+	copy(out, f.texts)
+	return out
 }
 
 type testEnv struct {
@@ -802,6 +811,122 @@ func TestPingPong(t *testing.T) {
 	pong := waitFor(t, env.out.jsonCh, "pong", func(m map[string]any) bool { return m["type"] == "pong" })
 	if pong["timestamp"] == "" {
 		t.Fatalf("pong without timestamp: %#v", pong)
+	}
+}
+
+func TestTTSCleanupRemovesEmojiMarkdownAndStageDirections(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.llm.set(func(ctx context.Context, msgs []llm.Message, onDelta func(string)) (string, error) {
+		onDelta("😄. **Привет**! *улыбается* (смеётся) Как дела?")
+		return "😄. **Привет**! *улыбается* (смеётся) Как дела?", nil
+	})
+	env.hello("opus")
+	waitFor(t, env.out.jsonCh, "hello reply", func(m map[string]any) bool { return m["type"] == "hello" })
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "привет"})
+	waitFor(t, env.out.jsonCh, "tts stop", func(m map[string]any) bool {
+		return m["type"] == "tts" && m["state"] == "stop"
+	})
+	env.waitTurnIdle(t)
+
+	want := []string{"Привет!", "Как дела?"}
+	got := env.tts.textsCopy()
+	if len(got) != len(want) {
+		t.Fatalf("tts texts = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("tts text[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	for _, m := range env.out.snapshotJSON() {
+		if m["type"] == "tts" && m["state"] == "sentence_start" {
+			txt, _ := m["text"].(string)
+			if strings.ContainsAny(txt, "*😄()") {
+				t.Fatalf("sentence_start text not cleaned: %q", txt)
+			}
+		}
+	}
+	// The assistant reply stored for the next LLM turn is cleaned as well.
+	foundHistory := false
+	for _, m := range env.sess.history {
+		if m.Role != "assistant" {
+			continue
+		}
+		foundHistory = true
+		if strings.ContainsAny(m.Content, "*😄()") {
+			t.Fatalf("assistant history not cleaned: %q", m.Content)
+		}
+	}
+	if !foundHistory {
+		t.Fatal("assistant reply missing from history")
+	}
+}
+
+func TestTTSCleanupSkipsNonSpeakableSentence(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.llm.set(func(ctx context.Context, msgs []llm.Message, onDelta func(string)) (string, error) {
+		onDelta("😄. Только текст!")
+		return "😄. Только текст!", nil
+	})
+	env.hello("opus")
+	waitFor(t, env.out.jsonCh, "hello reply", func(m map[string]any) bool { return m["type"] == "hello" })
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "привет"})
+	waitFor(t, env.out.jsonCh, "tts stop", func(m map[string]any) bool {
+		return m["type"] == "tts" && m["state"] == "stop"
+	})
+	env.waitTurnIdle(t)
+
+	got := env.tts.textsCopy()
+	if len(got) != 1 || got[0] != "Только текст!" {
+		t.Fatalf("tts texts = %#v, want [\"Только текст!\"]", got)
+	}
+}
+
+func TestTTSCleanupCanBeDisabled(t *testing.T) {
+	env := newTestEnv(t, func(c *config.Config) { c.Chat.CleanTTSText = false })
+	raw := "Привет! 😄 *улыбается* Как дела?"
+	env.llm.set(func(ctx context.Context, msgs []llm.Message, onDelta func(string)) (string, error) {
+		onDelta(raw)
+		return raw, nil
+	})
+	env.hello("opus")
+	waitFor(t, env.out.jsonCh, "hello reply", func(m map[string]any) bool { return m["type"] == "hello" })
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "привет"})
+	waitFor(t, env.out.jsonCh, "tts stop", func(m map[string]any) bool {
+		return m["type"] == "tts" && m["state"] == "stop"
+	})
+	env.waitTurnIdle(t)
+
+	want := []string{"Привет!", "😄 *улыбается* Как дела?"}
+	got := env.tts.textsCopy()
+	if len(got) != len(want) {
+		t.Fatalf("tts texts = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("tts text[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	foundRawSentence := false
+	for _, m := range env.out.snapshotJSON() {
+		if m["type"] == "tts" && m["state"] == "sentence_start" && m["text"] == want[1] {
+			foundRawSentence = true
+		}
+	}
+	if !foundRawSentence {
+		t.Fatal("sentence_start must keep raw text when clean_tts_text is false")
+	}
+	foundHistory := false
+	for _, m := range env.sess.history {
+		if m.Role == "assistant" {
+			foundHistory = true
+			if m.Content != raw {
+				t.Fatalf("assistant history = %q, want raw %q", m.Content, raw)
+			}
+		}
+	}
+	if !foundHistory {
+		t.Fatal("assistant reply missing from history")
 	}
 }
 

@@ -80,6 +80,8 @@ EdgeTTS is the free online provider. Because it is shared and rate-limited, the 
 
 Set `tts.fallback_provider: openai` (with the `tts.openai` section configured) to fall back to an OpenAI-compatible TTS (`/audio/speech`) when Edge still fails after its retries; the fallback synthesizes the same sentence, and if it also fails the sentence is skipped with a warning. Queue waiting time and fallback calls are exposed in `/admin/api/status` as stage metrics `edge_tts_semaphore_wait` and `tts_fallback`.
 
+Before synthesis every sentence is cleaned with `dialog.CleanForTTS`: emoji, markdown formatting, list markers, `*action*` notes and short parenthetical stage directions such as `(улыбается)` / `(smiles)` are removed; sentences without speakable text are skipped. The cleaned text is used for `tts sentence_start` and stored as the assistant turn in dialogue history, so the LLM does not imitate emoji/markdown style. Cleanup is enabled by default and can be disabled with `chat.clean_tts_text: false` (model text is then sent to TTS and stored in history unchanged). Keep `chat.system_prompt` explicit about plain speakable text (see `configs/config.example.yaml`).
+
 See [`configs/config.example.yaml`](configs/config.example.yaml) for the full list of annotated options.
 
 ### MQTT+UDP
@@ -105,7 +107,7 @@ When `mqttudp` is enabled, OTA returns an `mqtt` block (`endpoint`, `client_id`,
 Set `admin.enabled: true` and configure `admin.token` (or the `XIAOZHI_ADMIN_TOKEN` env var). Open `http://<server>:8003/admin/` and enter the token — it is stored in `sessionStorage` and sent only via `Authorization: Bearer` to `/admin/api/*`.
 
 API endpoints: `GET /admin/api/status`, `/devices`, `/sessions`, `/config`; `POST /admin/api/providers/test`, `/reload`.
-Hot-reload (no restart): `chat.system_prompt`, `chat` timeouts, history limits, `chat.barge_in`, and `log.level` apply to new sessions; existing sessions keep their config snapshot. Providers, ports, transports, and secrets require a restart.
+Hot-reload (no restart): `chat.system_prompt`, `chat` timeouts, `chat.clean_tts_text`, history limits, `chat.barge_in`, and `log.level` apply to new sessions; existing sessions keep their config snapshot. Providers, ports, transports, and secrets require a restart.
 
 ## Deploying to Raspberry Pi
 
