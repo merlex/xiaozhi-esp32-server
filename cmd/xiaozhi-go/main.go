@@ -47,7 +47,7 @@ func resolveHealthcheckURL(configPath, explicitURL string) string {
 	if explicitURL != "" {
 		return explicitURL
 	}
-	if cfg, err := config.Load(configPath); err == nil {
+	if cfg, err := config.LoadBase(configPath); err == nil {
 		if host, port, err := net.SplitHostPort(cfg.Server.HTTPListen); err == nil && port != "" {
 			if host == "" || host == "0.0.0.0" || host == "::" {
 				host = "127.0.0.1"

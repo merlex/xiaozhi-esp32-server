@@ -55,6 +55,10 @@ type pendingConfirm struct {
 	format             string
 	playback           *media.PlaybackRequest
 	llmBudgetRemaining time.Duration
+	// Logical turn identity preserved across confirm pause/resume for observability.
+	logicalTurnID uint64
+	turnStartedAt time.Time
+	ttsErrorCode  string
 }
 
 // normalizeConfirmPhrase lowercases, replaces punctuation/symbols with spaces,

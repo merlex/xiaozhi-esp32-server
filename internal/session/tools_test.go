@@ -14,8 +14,10 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
 	"github.com/merlex/xiaozhi-esp32-server/internal/llm"
 	"github.com/merlex/xiaozhi-esp32-server/internal/media"
+	"github.com/merlex/xiaozhi-esp32-server/internal/observability"
 	"github.com/merlex/xiaozhi-esp32-server/internal/protocol"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
+	"github.com/merlex/xiaozhi-esp32-server/internal/tts"
 )
 
 type fakeToolProvider struct {
@@ -51,6 +53,19 @@ func (f *fakeToolProvider) callNames() []string {
 func newToolTestEnv(t *testing.T, prov *fakeToolProvider, mutate func(*config.Config)) *testEnv {
 	t.Helper()
 	return newTestEnv(t, func(c *config.Config) {
+		c.MCP.Enabled = true
+		c.MCP.MaxRounds = 4
+		c.MCP.ToolTimeout = config.Duration(2 * time.Second)
+		c.MCP.ConfirmTimeout = config.Duration(10 * time.Second)
+		if mutate != nil {
+			mutate(c)
+		}
+	})
+}
+
+func newObservedToolTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
+	t.Helper()
+	return newObservedTestEnv(t, func(c *config.Config) {
 		c.MCP.Enabled = true
 		c.MCP.MaxRounds = 4
 		c.MCP.ToolTimeout = config.Duration(2 * time.Second)
@@ -400,6 +415,16 @@ func TestAbortInToolPhaseInsideLateWindowCancels(t *testing.T) {
 	})
 	attachTools(env, prov)
 
+	var ttsCalls atomic.Int32
+	env.tts.set(func(ctx context.Context, text string) (tts.Result, error) {
+		if ttsCalls.Add(1) == 1 {
+			pcm := make([]int16, 2880)
+			return tts.Result{PCM: pcm, SampleRate: 24000}, nil
+		}
+		<-ctx.Done()
+		return tts.Result{}, ctx.Err()
+	})
+
 	var n atomic.Int32
 	env.llm.setWithTools(func(ctx context.Context, _ []llm.Message, _ []llm.ToolDef, _ func(string)) (llm.StreamResult, error) {
 		if n.Add(1) == 1 {
@@ -422,7 +447,11 @@ func TestAbortInToolPhaseInsideLateWindowCancels(t *testing.T) {
 
 	// Barge-in starts T2 with lateAbortUntil = now + 5s.
 	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "t2"})
-	<-inTool
+	select {
+	case <-inTool:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for T2 to enter tool phase")
+	}
 	// Abort inside late window while in phaseTool MUST cancel T2.
 	env.sendJSON(map[string]any{"type": "abort"})
 	waitUntil(t, "T2 cancelled in phaseTool", func() bool { return env.sess.CurrentTurnID() == 0 })
@@ -553,6 +582,189 @@ func TestAbortInIdleClearsConfirmPendingWithoutTTSStop(t *testing.T) {
 	env.waitTurnIdle(t)
 	if dangerCalls.Load() != 0 {
 		t.Fatalf("danger tool must not run after abort cleared pending, got %d calls", dangerCalls.Load())
+	}
+}
+
+func observedEvents(env *testEnv, kind string) []observability.Event {
+	if env.obs == nil {
+		return nil
+	}
+	env.obs.FlushNow()
+	page := env.obs.QueryEvents(observability.EventFilter{
+		DeviceID:  "dev1",
+		SessionID: "sess1",
+		Kind:      kind,
+		Limit:     200,
+	})
+	return page.Items
+}
+
+func waitObservedEvent(t *testing.T, env *testEnv, kind string, pred func(observability.Event) bool) observability.Event {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, ev := range observedEvents(env, kind) {
+			if pred(ev) {
+				return ev
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %s event", kind)
+	return observability.Event{}
+}
+
+func newConfirmDangerProvider(calls *atomic.Int32) *fakeToolProvider {
+	return &fakeToolProvider{
+		defs: []tools.ToolDef{{Name: "danger", Provider: "builtin", Confirm: true}},
+		fn: func(_ context.Context, _ tools.CallContext, _ string, _ json.RawMessage) (tools.Result, error) {
+			calls.Add(1)
+			return tools.Result{Content: "executed"}, nil
+		},
+	}
+}
+
+func startConfirmTurn(t *testing.T, env *testEnv) {
+	t.Helper()
+	env.hello("opus")
+	waitFor(t, env.out.jsonCh, "hello", func(m map[string]any) bool { return m["type"] == "hello" })
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "опасно"})
+	waitFor(t, env.out.jsonCh, "confirm stop", func(m map[string]any) bool { return m["type"] == "tts" && m["state"] == "stop" })
+	env.waitTurnIdle(t)
+}
+
+func TestConfirmTimeoutRecordsOutcomeAndTurnStart(t *testing.T) {
+	checkNoLeaks(t)
+
+	var calls atomic.Int32
+	prov := newConfirmDangerProvider(&calls)
+	env := newObservedToolTestEnv(t, func(c *config.Config) {
+		c.MCP.ConfirmTimeout = config.Duration(120 * time.Millisecond)
+	})
+	attachTools(env, prov)
+	env.llm.setWithTools(func(_ context.Context, _ []llm.Message, _ []llm.ToolDef, _ func(string)) (llm.StreamResult, error) {
+		return llm.StreamResult{ToolCalls: []llm.ToolCall{{
+			ID: "d1", Type: "function", Function: llm.ToolFunction{Name: "builtin__danger", Arguments: "{}"},
+		}}}, nil
+	})
+	startConfirmTurn(t, env)
+
+	ev := waitObservedEvent(t, env, "turn_abort", func(ev observability.Event) bool {
+		return ev.ErrorCode == "confirm_timeout" && ev.Outcome == "timeout"
+	})
+	if ev.TurnID == 0 {
+		t.Fatalf("turn_abort must carry logical turn_id: %+v", ev)
+	}
+	starts := observedEvents(env, "turn_start")
+	if len(starts) != 1 || starts[0].TurnID != ev.TurnID {
+		t.Fatalf("expected single turn_start with logical id=%d, got %+v", ev.TurnID, starts)
+	}
+	if finishes := observedEvents(env, "turn_finish"); len(finishes) != 0 {
+		t.Fatalf("confirm timeout must not emit turn_finish: %+v", finishes)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("timed out confirm tool must not execute, calls=%d", calls.Load())
+	}
+	stats := env.obs.QueryStatistics(observability.StatsFilter{DeviceID: "dev1"})
+	if stats.Summary.TurnsTimeout != 1 || stats.Summary.TurnsAborted != 0 || stats.Summary.TurnsOK != 0 {
+		t.Fatalf("unexpected turn stats after confirm timeout: %+v", stats.Summary)
+	}
+}
+
+func TestConfirmAcceptKeepsSingleLogicalTurnLifecycle(t *testing.T) {
+	checkNoLeaks(t)
+
+	var calls atomic.Int32
+	prov := newConfirmDangerProvider(&calls)
+	env := newObservedToolTestEnv(t, nil)
+	attachTools(env, prov)
+	var round atomic.Int32
+	env.llm.setWithTools(func(_ context.Context, _ []llm.Message, _ []llm.ToolDef, _ func(string)) (llm.StreamResult, error) {
+		if round.Add(1) == 1 {
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{{
+				ID: "d1", Type: "function", Function: llm.ToolFunction{Name: "builtin__danger", Arguments: "{}"},
+			}}}, nil
+		}
+		return llm.StreamResult{Content: "Готово."}, nil
+	})
+	startConfirmTurn(t, env)
+	start := waitObservedEvent(t, env, "turn_start", func(ev observability.Event) bool { return ev.TurnID != 0 })
+
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "да"})
+	waitFor(t, env.out.jsonCh, "resume stop", func(m map[string]any) bool { return m["type"] == "tts" && m["state"] == "stop" })
+	env.waitTurnIdle(t)
+
+	finish := waitObservedEvent(t, env, "turn_finish", func(ev observability.Event) bool { return ev.TurnID == start.TurnID })
+	if finish.Outcome != "ok" {
+		t.Fatalf("unexpected finish outcome: %+v", finish)
+	}
+	starts := observedEvents(env, "turn_start")
+	if len(starts) != 1 {
+		t.Fatalf("confirm resume must not emit a second turn_start: %+v", starts)
+	}
+	if aborts := observedEvents(env, "turn_abort"); len(aborts) != 0 {
+		t.Fatalf("accepted confirm must not emit turn_abort: %+v", aborts)
+	}
+	if finishes := observedEvents(env, "turn_finish"); len(finishes) != 1 {
+		t.Fatalf("expected exactly one turn_finish, got %+v", finishes)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("confirmed tool calls=%d, want 1", calls.Load())
+	}
+	stats := env.obs.QueryStatistics(observability.StatsFilter{DeviceID: "dev1"})
+	if stats.Summary.TurnsOK != 1 || stats.Summary.TurnsAborted != 0 || stats.Summary.TurnsTimeout != 0 {
+		t.Fatalf("unexpected turn stats after confirm accept: %+v", stats.Summary)
+	}
+}
+
+func TestConfirmAbortAndDisconnectRecordOutcome(t *testing.T) {
+	checkNoLeaks(t)
+
+	for _, tc := range []struct {
+		name       string
+		disconnect bool
+		wantCode   string
+	}{
+		{name: "abort", wantCode: "abort"},
+		{name: "disconnect", disconnect: true, wantCode: "disconnect"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkNoLeaks(t)
+			var calls atomic.Int32
+			prov := newConfirmDangerProvider(&calls)
+			env := newObservedToolTestEnv(t, nil)
+			attachTools(env, prov)
+			env.llm.setWithTools(func(_ context.Context, _ []llm.Message, _ []llm.ToolDef, _ func(string)) (llm.StreamResult, error) {
+				return llm.StreamResult{ToolCalls: []llm.ToolCall{{
+					ID: "d1", Type: "function", Function: llm.ToolFunction{Name: "builtin__danger", Arguments: "{}"},
+				}}}, nil
+			})
+			startConfirmTurn(t, env)
+			start := waitObservedEvent(t, env, "turn_start", func(ev observability.Event) bool { return ev.TurnID != 0 })
+
+			if tc.disconnect {
+				env.cancel()
+				select {
+				case <-env.done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("session did not exit")
+				}
+			} else {
+				env.sendJSON(map[string]any{"type": "abort"})
+			}
+			ev := waitObservedEvent(t, env, "turn_abort", func(ev observability.Event) bool {
+				return ev.TurnID == start.TurnID && ev.ErrorCode == tc.wantCode && ev.Outcome == "aborted"
+			})
+			if ev.TurnID != start.TurnID {
+				t.Fatalf("abort turn_id=%d, want logical %d", ev.TurnID, start.TurnID)
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("aborted confirm tool must not execute, calls=%d", calls.Load())
+			}
+			if finishes := observedEvents(env, "turn_finish"); len(finishes) != 0 {
+				t.Fatalf("aborted confirm must not emit turn_finish: %+v", finishes)
+			}
+		})
 	}
 }
 

@@ -61,7 +61,7 @@ func (p *Provider) searchTavily(ctx context.Context, query string) (tools.Result
 		return tools.Result{IsError: true}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.searchClient.Do(req)
 	if err != nil {
 		return tools.Result{IsError: true}, fmt.Errorf("tavily request: %w", err)
 	}
@@ -126,7 +126,7 @@ func (p *Provider) searchYandex(ctx context.Context, query string) (tools.Result
 	}
 	req.Header.Set("Authorization", "Api-Key "+strings.TrimSpace(p.cfg.Tools.Search.APIKey))
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.searchClient.Do(req)
 	if err != nil {
 		return tools.Result{IsError: true}, fmt.Errorf("yandex search request: %w", err)
 	}

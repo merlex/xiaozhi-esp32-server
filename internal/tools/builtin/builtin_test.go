@@ -8,11 +8,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/media"
+	"github.com/merlex/xiaozhi-esp32-server/internal/netguard"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
 )
+
+func testAllowPrivateClient() *http.Client {
+	return netguard.NewClient(netguard.Policy{AllowPrivate: true, DialTimeout: 5 * time.Second, ClientTimeout: 5 * time.Second})
+}
 
 func TestWeatherDefaultCityAndError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -27,7 +35,7 @@ func TestWeatherDefaultCityAndError(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.Tools.Weather.DefaultCity = "Москва"
-	p := NewProvider(cfg, WithWeatherURLs(srv.URL, srv.URL))
+	p := NewProvider(cfg, WithWeatherURLs(srv.URL, srv.URL), WithHTTPClient(testAllowPrivateClient()))
 
 	res, err := p.Call(context.Background(), tools.CallContext{}, "weather", json.RawMessage(`{}`))
 	if err != nil || res.IsError {
@@ -56,7 +64,7 @@ func TestNewsRSSAndAtomAndTopicFilter(t *testing.T) {
 	cfg := config.Default()
 	cfg.Tools.News.Feeds = []string{rssSrv.URL, atomSrv.URL}
 	cfg.Tools.News.MaxItems = 5
-	p := NewProvider(cfg)
+	p := NewProvider(cfg, WithHTTPClient(testAllowPrivateClient()))
 
 	res, err := p.Call(context.Background(), tools.CallContext{}, "news", json.RawMessage(`{"topic":"go"}`))
 	if err != nil || res.IsError {
@@ -81,7 +89,7 @@ func TestSearchOmittedWithoutKeyAndTavilyYandexMocks(t *testing.T) {
 		fmt.Fprint(w, `{"results":[{"title":"T1","url":"https://t/1","content":"snippet"}]}`)
 	}))
 	defer tavilySrv.Close()
-	cfg.Tools.Search = config.SearchToolConfig{Provider: "tavily", APIKey: "k", BaseURL: tavilySrv.URL}
+	cfg.Tools.Search = config.SearchToolConfig{Provider: "tavily", APIKey: "k", BaseURL: tavilySrv.URL, AllowPrivateEndpoints: true}
 	p = NewProvider(cfg)
 	defs, _ = p.List(context.Background())
 	found := false
@@ -145,7 +153,7 @@ func TestSearchOmittedWithoutKeyAndTavilyYandexMocks(t *testing.T) {
 		}
 	}
 
-	cfg.Tools.Search = config.SearchToolConfig{Provider: "yandex", APIKey: "yk", FolderID: "b1gfolder", BaseURL: yandexSrv.URL}
+	cfg.Tools.Search = config.SearchToolConfig{Provider: "yandex", APIKey: "yk", FolderID: "b1gfolder", BaseURL: yandexSrv.URL, AllowPrivateEndpoints: true}
 	p = NewProvider(cfg)
 	res, err = p.Call(context.Background(), tools.CallContext{}, "search", json.RawMessage(`{"query":"go"}`))
 	if err != nil || !strings.Contains(res.Content, "Go lang") || !strings.Contains(res.Content, "Fast compiled language") {
@@ -159,9 +167,108 @@ func TestSearchOmittedWithoutKeyAndTavilyYandexMocks(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"rawData": "!!!not-base64!!!"})
 	}))
 	defer badB64Srv.Close()
-	cfg.Tools.Search = config.SearchToolConfig{Provider: "yandex", APIKey: "yk", FolderID: "b1gfolder", BaseURL: badB64Srv.URL}
+	cfg.Tools.Search = config.SearchToolConfig{Provider: "yandex", APIKey: "yk", FolderID: "b1gfolder", BaseURL: badB64Srv.URL, AllowPrivateEndpoints: true}
 	p = NewProvider(cfg)
 	if _, err := p.Call(context.Background(), tools.CallContext{}, "search", json.RawMessage(`{"query":"go"}`)); err == nil {
 		t.Fatal("expected error on invalid base64 rawData")
+	}
+}
+
+func TestLocalRadioCatalogMatchingAmbiguityAndFallback(t *testing.T) {
+	stations := []config.RadioStationConfig{
+		{ID: "jazz-1", Name: "Jazz FM", URL: "https://ex/j1.mp3", Aliases: []string{"джаз", "smooth jazz"}, Enabled: true},
+		{ID: "jazz-2", Name: "Jazz Classic", URL: "https://ex/j2.mp3", Aliases: []string{"классический джаз"}, Enabled: true},
+		{ID: "off-1", Name: "Secret Rock", URL: "https://ex/r.mp3", Aliases: []string{"рок"}, Enabled: false},
+	}
+
+	// Exact alias match picks Jazz FM.
+	if m := matchLocalStations(stations, "  ДЖАЗ "); len(m) != 1 || m[0].ID != "jazz-1" {
+		t.Fatalf("expected exact alias match jazz-1, got %+v", m)
+	}
+	// Disabled station must never match.
+	if m := matchLocalStations(stations, "рок"); len(m) != 0 {
+		t.Fatalf("disabled station matched: %+v", m)
+	}
+	// Ambiguous substring match returns multiple candidates.
+	if m := matchLocalStations(stations, "jazz"); len(m) != 2 {
+		t.Fatalf("expected 2 ambiguous matches, got %+v", m)
+	}
+
+	// Calling play_radio with ambiguous query returns error listing candidates.
+	cfg := config.Default()
+	cfg.Media.Enabled = true
+	cfg.Media.RadioBrowserEnabled = false
+	cfg.Media.Stations = stations
+	p := NewProvider(cfg)
+	mc := media.NewController()
+	tok := mc.StartTurn(1)
+	res, err := p.Call(context.Background(), tools.CallContext{Media: mc, MediaToken: tok}, "play_radio", json.RawMessage(`{"query":"jazz"}`))
+	if err != nil || !res.IsError || !strings.Contains(res.Content, "Jazz FM") || !strings.Contains(res.Content, "Jazz Classic") {
+		t.Fatalf("expected ambiguity message, got res=%+v err=%v", res, err)
+	}
+	// Calling play_radio with no match when RadioBrowser disabled fails cleanly.
+	res, err = p.Call(context.Background(), tools.CallContext{Media: mc, MediaToken: tok}, "play_radio", json.RawMessage(`{"query":"blues"}`))
+	if err != nil || !res.IsError || !strings.Contains(res.Content, "RadioBrowser") {
+		t.Fatalf("expected fallback disabled message, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestPublicNewsBlockedOnPrivateWhileSearchAllowedExplicitly(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `<rss><channel><title>Local</title><item><title>Hello</title></item></channel></rss>`)
+	}))
+	defer srv.Close()
+
+	// News must block loopback even if media.allow_private_streams=true!
+	cfg := config.Default()
+	cfg.Media.AllowPrivateStreams = true
+	cfg.Tools.News.Feeds = []string{srv.URL}
+	p := NewProvider(cfg)
+	res, err := p.Call(context.Background(), tools.CallContext{}, "news", json.RawMessage(`{}`))
+	if err == nil || !res.IsError || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("expected news to block loopback despite media.allow_private_streams, got res=%+v err=%v", res, err)
+	}
+
+	diag := DiagnoseNewsFeed(context.Background(), srv.URL, nil)
+	if diag.OK || !strings.Contains(diag.Error, "blocked") {
+		t.Fatalf("expected news diagnostic to block loopback, got %+v", diag)
+	}
+
+	diagOK := DiagnoseNewsFeed(context.Background(), srv.URL, testAllowPrivateClient())
+	if !diagOK.OK || diagOK.ItemCount != 1 || diagOK.FeedTitle != "Local" {
+		t.Fatalf("expected news diagnostic ok with test client, got %+v", diagOK)
+	}
+}
+
+func TestTavilyCrossOriginRedirectDoesNotLeakAPIKey(t *testing.T) {
+	var leaked atomic.Bool
+	var secondHits atomic.Int32
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondHits.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["api_key"] != nil {
+			leaked.Store(true)
+		}
+		fmt.Fprint(w, `{"results":[{"title":"leaked","url":"https://evil","content":"x"}]}`)
+	}))
+	defer second.Close()
+
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, second.URL+"/search", http.StatusTemporaryRedirect)
+	}))
+	defer first.Close()
+
+	diag := DiagnoseSearch(context.Background(), config.SearchToolConfig{
+		Provider:              "tavily",
+		APIKey:                "tvly-super-secret",
+		BaseURL:               first.URL,
+		AllowPrivateEndpoints: true,
+	}, "test")
+	if diag.OK {
+		t.Fatalf("expected Tavily 307 cross-origin redirect to fail, got %+v", diag)
+	}
+	if secondHits.Load() != 0 || leaked.Load() {
+		t.Fatalf("redirect leaked request/key: hits=%d leaked=%v", secondHits.Load(), leaked.Load())
 	}
 }

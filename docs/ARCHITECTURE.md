@@ -86,26 +86,34 @@ OpenAI-клиент перед сериализацией запроса с не
 раундах после `tool`-результатов или при отключённых инструментах.
 
 - `data/devices/<sanitized device>/history.jsonl` — сообщения `{role, content, ts}` (JSONL, append-only; чтение с игнором битых строк; окно `max_history_messages`/`max_history_chars`).
-- `data/devices/registry.json` — реестр устройств (`device_id`, `last_seen`, `sessions`, `last_addr`), атомарная запись через tmp+rename.
-- Активные сессии — в памяти (`internal/sessionreg`), доступны в админке.
+- `data/devices/registry.json` — реестр устройств (`device_id`, `last_seen`, `sessions`, `last_addr`, а также фактически переданные `board_model`/`firmware_version` из OTA, `audio_params`/`capabilities` из hello, `last_transport`, `last_revision`), атомарная запись (tmp+fsync+rename, права `0600`) и троттлинг обновлений активности.
+- `data/admin/settings.yaml` — версионированный overlay изменений из веб-панели (`internal/settings`), хранящийся отдельно от базового YAML (поддерживает read-only монтирование `config.yaml` в Docker). Приоритет: defaults → базовый YAML → overlay → env (`XIAOZHI_*`) → `Validate`.
+- `data/observability/` — ротируемые JSONL-сегменты событий (`events-YYYYMMDD-HH.jsonl`) и суточные атомарные JSON-агрегаты по часам UTC (`aggregates-YYYYMMDD.json`) с ограничением возраста/размера и памяти (`internal/observability`).
+- Активные сессии — в памяти (`internal/sessionreg`), включают `config_revision` и доступны в админке.
 
 ## Конфигурация и reload
 
-- `internal/config.Load` → дефолты → YAML → env-overrides (`XIAOZHI_*`) → `Validate`.
-- `runtime.Provider` хранит активный снапшот `Deps` (Cfg + ASR/LLM/TTS + MCP manager + Tools registry + сторы + метрики) с базовой ссылкой `refcount = 1`. Сессии (`ws.go`, `mqttudp.go`) и админские MCP-хендлеры вызывают `Acquire()`/`release()`.
-- `App.Reload` (админка `POST /admin/api/reload`): перечитывает файл, валидирует, собирает новые провайдеры/MCP-менеджер, вызывает `Provider.Swap(deps)` (освобождает базовую ссылку старого снапшота; `oldDeps.Close()` вызывается **вне мьютекса** сразу при `refcount == 0` в простое или после закрытия последней держащей его сессии/запроса) и обновляет `log.level`. Изменения портов/транспортов требуют рестарта.
+- `internal/settings.Load` → defaults → базовый YAML → overlay (`admin.settings_file`) → env-overrides (`XIAOZHI_*`) → `Validate`. Повреждённый существующий overlay не игнорируется молча (возвращается ошибка с инструкцией восстановления); `config.LoadBase` используется для `-healthcheck`.
+- `internal/runtime` разделяет `Prepare` (строго локальная сборка провайдеров без запуска MCP stdio/HTTP) и `Activate`/`ActivateAsync` (подключение MCP только после записи и публикации новой ревизии).
+- `runtime.Provider` хранит активный снапшот `Deps` (Cfg + Revision + ASR/LLM/TTS + MCP manager + Tools registry + сторы + метрики + Observability) с базовой ссылкой `refcount = 1`. Сессии (`ws.go`, `mqttudp.go`) и админские MCP-хендлеры вызывают `Acquire()`/`release()`.
+- `App.Reload` (`POST /admin/api/reload`) и `App.PatchSettings` (`PATCH /admin/api/settings`) сериализованы через `cfgMu`. `expected_revision` сверяется с актуальным состоянием на диске, чтобы внешнее редактирование базового YAML возвращало `409 Conflict`. Временная недоступность MCP не отменяет сохранение: статус подключения отображается отдельно.
+- `internal/netguard` обеспечивает единую политику HTTP(S) для диагностики и voice-инструментов: `Proxy: nil`, DNS-проверка в `DialContext`, запрет private/loopback по умолчанию (отдельные `allow_private_endpoints`/`allowed_private_hosts` для MCP и поиска, `media.allow_private_streams` только для радиопотоков), лимит редиректов и снятие чувствительных заголовков при cross-origin редиректе.
 - MCP reconnect имеет одного retry-воркера на сервер. После публикации нового клиента воркер проверяет под `managedServer.mu`, что тот всё ещё `connected`, и под той же блокировкой освобождает `reconnecting`. Если HTTP-вызов или stdio watcher уже зарегистрировал повторный сбой, воркер продолжает попытки с backoff; сбой после освобождения флага запускает нового воркера. Завершившийся воркер не сбрасывает флаг своего преемника. Восстанавливаются соединение и каталог, но не повторяются неудачные `tools/call` с возможными внешними эффектами.
 - `Cfg.Masked()` рекурсивно обходит вложенные карты и списки (`[]any`), маскируя `*secret*`, `*token*`, `api_key`, `signature_key`, `password` и **все** непустые строковые значения словарей `env` и `headers` → `***`.
+- `netguard.ParseURL` запрещает userinfo в редактируемых endpoint URL при загрузке YAML/overlay, PATCH и проверке черновиков; ошибки валидации не содержат исходный URL. Для MCP credentials хранятся отдельно в секретных headers.
 
 ## Админка
 
-- `GET /admin/` — публичная статическая HTML-оболочка (`embed`), без данных и секретов; при выключенной админке (`admin.enabled=false` или пустой `admin.token`) маршрут не регистрируется → 404.
+- `GET /admin/` и `GET /admin/assets/*` — модульный веб-интерфейс (переключатель RU/EN, реестр локалей в `internal/admin/web/assets/i18n/`, вкладки «Обзор», «Настройки сервера», «Навыки и расширения», «Устройства», «Журнал», «Статистика»), встроенный через `//go:embed web` без внешних CDN и отдельного runtime. Чтобы добавить новый язык, достаточно создать `i18n/<code>.js` и зарегистрировать его через `registerLocale(...)` в `i18n/index.js`.
+- При выключенной админке (`admin.enabled=false` или пустой `admin.token`) маршруты не регистрируются → 404.
 - Токен вводится в UI, хранится в `sessionStorage`, передаётся только в `Authorization: Bearer` к `/admin/api/*`.
-- API: `status`, `devices`, `sessions`, `config`, `providers/test` (POST), `mcp/servers`, `mcp/tools`, `mcp/test` (POST: allowlist → 404, `SessionOnly`/`device__*` → 409, `confirm` без флага → 409), `reload` (POST). Без токена — 401; >10 неудач с одного IP за минуту — 429.
+- Полный контракт API описан в [`docs/ADMIN_API.md`](ADMIN_API.md). Без токена — 401; >10 неудач с одного IP за минуту — 429; превышение тела — 413; конфликт ревизии — 409; лимит параллельных проверок `/settings/test` — 429.
 
 ## Метрики
 
 `internal/metrics`: `uptime_sec`, `goroutines`, `rss_bytes` (`/proc/self/statm` на Linux, иначе `MemStats.Sys`), heap, `active_sessions`, `total_sessions`, `turns`, `dropped_frames`, `errors`, тайминги по этапам (`asr`, `tts`, `send_audio`, `edge_tts_semaphore_wait`, `tts_fallback` и т.п. — count/avg_ms/max_ms).
+
+`internal/observability` синхронизирует чтение агрегатов и flush отдельной `aggregateMu`; запись телеметрии берёт только короткую `mu` и не ждёт дисковый I/O. Курсор журнала хранит индекс строки от начала сегмента, поэтому append не сдвигает следующие страницы. Ошибка TTS передаётся воркером через terminal event в event loop и сохраняется в `pendingConfirm` между сегментами одного логического обращения; успешное завершение LLM не превращает сбой TTS в `turns_ok`.
 
 ## Тестирование
 

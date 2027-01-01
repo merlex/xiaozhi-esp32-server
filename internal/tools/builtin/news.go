@@ -107,7 +107,7 @@ func (p *Provider) fetchFeed(ctx context.Context, feedURL string) ([]feedItem, e
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "xiaozhi-go/0.1")
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.publicClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("feed fetch: %w", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/netguard"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
 )
 
@@ -78,6 +79,7 @@ func (ms *managedServer) Call(ctx context.Context, _ tools.CallContext, name str
 type Manager struct {
 	logger         *slog.Logger
 	timeout        time.Duration
+	httpPolicy     netguard.Policy
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
 
@@ -101,8 +103,15 @@ func NewManager(cfg config.MCPConfig, logger *slog.Logger) *Manager {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		logger:         logger,
-		timeout:        timeout,
+		logger:  logger,
+		timeout: timeout,
+		httpPolicy: netguard.Policy{
+			AllowPrivate:        cfg.AllowPrivateEndpoints,
+			AllowedPrivateHosts: append([]string(nil), cfg.AllowedPrivateHosts...),
+			DialTimeout:         timeout,
+			ClientTimeout:       timeout,
+			MaxRedirects:        3,
+		},
 		initialBackoff: time.Second,
 		maxBackoff:     30 * time.Second,
 		ctx:            ctx,
@@ -166,7 +175,7 @@ func (m *Manager) connectServer(parent context.Context, ms *managedServer) error
 			cli = sc
 		}
 	case "http":
-		cli = NewHTTPClient(ms.cfg.URL, ms.cfg.Headers, m.timeout)
+		cli = NewHTTPClientWithPolicy(ms.cfg.URL, ms.cfg.Headers, m.timeout, m.httpPolicy)
 	}
 	if err == nil {
 		err = cli.Initialize(cctx)
@@ -320,16 +329,44 @@ func (m *Manager) Start(ctx context.Context) {
 		if !ms.cfg.Enabled {
 			continue
 		}
+		if m.isClosed() || ctx.Err() != nil {
+			return
+		}
 		if err := m.connectServer(ctx, ms); err != nil {
+			if m.isClosed() {
+				return
+			}
 			ms.mu.Lock()
-			ms.status = "error"
-			ms.errMsg = err.Error()
-			ms.cached = nil
+			if ms.status != "closed" {
+				ms.status = "error"
+				ms.errMsg = err.Error()
+				ms.cached = nil
+			}
 			ms.mu.Unlock()
 			m.logger.Warn("mcp server start failed", "server", ms.cfg.Name, "transport", ms.cfg.Transport, "err", err)
 			m.scheduleReconnect(ms)
 		}
 	}
+}
+
+// StartAsync launches Start in a background goroutine tracked by Close().
+// If Close has already been called, StartAsync is a no-op.
+func (m *Manager) StartAsync() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.wg.Add(1)
+	ctx := m.ctx
+	m.mu.Unlock()
+	go func() {
+		defer m.wg.Done()
+		m.Start(ctx)
+	}()
 }
 
 // Providers returns tools.Provider views for all enabled servers.

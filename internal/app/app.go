@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/admin"
@@ -18,9 +19,11 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/mcp"
 	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
 	"github.com/merlex/xiaozhi-esp32-server/internal/mqttudp"
+	"github.com/merlex/xiaozhi-esp32-server/internal/observability"
 	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
 	"github.com/merlex/xiaozhi-esp32-server/internal/server"
 	"github.com/merlex/xiaozhi-esp32-server/internal/sessionreg"
+	"github.com/merlex/xiaozhi-esp32-server/internal/settings"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools/builtin"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tts"
@@ -30,44 +33,76 @@ const Version = "0.1.0"
 
 // App is the running server application.
 type App struct {
-	configPath string
-	logger     *slog.Logger
-	levelVar   *slog.LevelVar
-	prov       *xruntime.Provider
-	metrics    *metrics.Metrics
-	sessions   *sessionreg.Registry
-	devices    *device.Registry
-	history    *dialog.Store
-	httpSrv    *server.HTTP
-	wsSrv      *server.WS
-	mqttSvc    *mqttudp.Service
+	configPath      string
+	logger          *slog.Logger
+	levelVar        *slog.LevelVar
+	prov            *xruntime.Provider
+	metrics         *metrics.Metrics
+	sessions        *sessionreg.Registry
+	devices         *device.Registry
+	history         *dialog.Store
+	obs             *observability.Collector
+	httpSrv         *server.HTTP
+	wsSrv           *server.WS
+	mqttSvc         *mqttudp.Service
+	startupSnapshot map[string]any
+
+	cfgMu  sync.Mutex
+	loaded *settings.Loaded
 }
 
-// New loads config and builds the application (without starting listeners).
+func buildStartupSnapshot(cfg *config.Config, settingsPath string) map[string]any {
+	return map[string]any{
+		"server.http_listen":           cfg.Server.HTTPListen,
+		"server.ws_listen":             cfg.Server.WSListen,
+		"admin.enabled":                cfg.AdminEnabled(),
+		"admin.settings_file":          settingsPath,
+		"chat.history_dir":             cfg.Chat.HistoryDir,
+		"chat.registry_file":           cfg.Chat.RegistryFile,
+		"mqttudp.enabled":              cfg.MQTTUDP.Enabled,
+		"observability.enabled":        cfg.Observability.Enabled,
+		"observability.dir":            cfg.Observability.Dir,
+		"observability.retention_days": cfg.Observability.RetentionDays,
+		"observability.max_bytes":      cfg.Observability.MaxBytes,
+	}
+}
+
+// New loads config + overlay and builds the application (without starting listeners).
 func New(configPath string) (*App, error) {
-	cfg, err := config.Load(configPath)
+	loaded, err := settings.Load(configPath)
 	if err != nil {
 		return nil, err
 	}
+	cfg := loaded.Cfg
 	logger, lv := logging.New(cfg.Log.Level, cfg.Log.Format)
 	m := metrics.New()
 	sessions := sessionreg.New()
 	devices := device.NewRegistry(cfg.Chat.RegistryFile)
 	history := dialog.NewStore(cfg.Chat.HistoryDir)
-	deps, err := xruntime.Build(cfg, logger, history, devices, sessions, m, xruntime.WithToolProviders(builtin.NewProvider(cfg)))
+	obs := observability.New(cfg.Observability)
+	deps, err := xruntime.Build(
+		cfg, logger, history, devices, sessions, m,
+		xruntime.WithRevision(loaded.Revision),
+		xruntime.WithObservability(obs),
+		xruntime.WithToolProviders(builtin.NewProvider(cfg)),
+	)
 	if err != nil {
+		obs.Close(context.Background())
 		return nil, err
 	}
 	prov := xruntime.NewProvider(deps)
 	a := &App{
-		configPath: configPath,
-		logger:     logger,
-		levelVar:   lv,
-		prov:       prov,
-		metrics:    m,
-		sessions:   sessions,
-		devices:    devices,
-		history:    history,
+		configPath:      configPath,
+		logger:          logger,
+		levelVar:        lv,
+		prov:            prov,
+		metrics:         m,
+		sessions:        sessions,
+		devices:         devices,
+		history:         history,
+		obs:             obs,
+		loaded:          loaded,
+		startupSnapshot: buildStartupSnapshot(cfg, loaded.SettingsPath),
 	}
 	if cfg.MQTTUDP.Enabled {
 		a.mqttSvc = mqttudp.New(prov, logger)
@@ -114,6 +149,8 @@ func (a *App) shutdown() {
 		a.mqttSvc.Close()
 	}
 	a.prov.Close()
+	a.devices.Flush()
+	a.obs.Close(ctx)
 }
 
 // HTTPAddr returns the bound HTTP address (after Run/Start).
@@ -122,19 +159,30 @@ func (a *App) HTTPAddr() string { return a.httpSrv.Addr() }
 // WSAddr returns the bound WS address.
 func (a *App) WSAddr() string { return a.wsSrv.Addr() }
 
-// Reload re-reads the config file and atomically swaps providers/config for new sessions.
+// Reload re-reads the base config + overlay and atomically swaps providers/config for new sessions.
 func (a *App) Reload() error {
-	cfg, err := config.Load(a.configPath)
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	loaded, err := settings.Load(a.configPath)
 	if err != nil {
 		return err
 	}
-	deps, err := xruntime.Build(cfg, a.logger, a.history, a.devices, a.sessions, a.metrics, xruntime.WithToolProviders(builtin.NewProvider(cfg)))
+	cfg := loaded.Cfg
+	deps, err := xruntime.Prepare(
+		cfg, a.logger, a.history, a.devices, a.sessions, a.metrics,
+		xruntime.WithRevision(loaded.Revision),
+		xruntime.WithObservability(a.obs),
+		xruntime.WithToolProviders(builtin.NewProvider(cfg)),
+	)
 	if err != nil {
 		return err
 	}
 	a.prov.Swap(deps)
+	a.loaded = loaded
+	deps.ActivateAsync()
 	a.levelVar.Set(logging.ParseLevel(cfg.Log.Level))
-	a.logger.Info("config reloaded", "providers", cfg.ASR.Provider+"/"+cfg.LLM.Provider+"/"+cfg.TTS.Provider)
+	a.obs.RecordConfigChange(loaded.Revision, "reload", nil)
+	a.logger.Info("config reloaded", "revision", loaded.Revision, "providers", cfg.ASR.Provider+"/"+cfg.LLM.Provider+"/"+cfg.TTS.Provider)
 	return nil
 }
 
@@ -143,15 +191,64 @@ func (a *App) Reload() error {
 func (a *App) Status() map[string]any {
 	snap := a.metrics.Snapshot()
 	snap["version"] = Version
-	cfg := a.prov.Get().Cfg
+	deps := a.prov.Get()
+	cfg := deps.Cfg
+	snap["config_revision"] = deps.Revision
 	snap["mqttudp_enabled"] = cfg.MQTTUDP.Enabled
 	snap["asr_provider"] = cfg.ASR.Provider
 	snap["llm_provider"] = cfg.LLM.Provider
 	snap["tts_provider"] = cfg.TTS.Provider
+	active := a.sessions.List()
+	onlineSet := map[string]struct{}{}
+	for _, s := range active {
+		onlineSet[s.DeviceID] = struct{}{}
+	}
+	snap["online_devices"] = len(onlineSet)
+	snap["known_devices"] = len(a.devices.List())
+	snap["dropped_events"] = a.obs.DroppedEvents()
+	snap["dropped_aggregates"] = a.obs.DroppedAggregates()
 	return snap
 }
 
-func (a *App) Devices() any { return a.devices.List() }
+type deviceSummary struct {
+	device.Info
+	Online         bool `json:"online"`
+	ActiveSessions int  `json:"active_sessions"`
+}
+
+func (a *App) Devices() any {
+	devs := a.devices.List()
+	sessByDev := map[string]int{}
+	for _, s := range a.sessions.List() {
+		sessByDev[s.DeviceID]++
+	}
+	out := make([]deviceSummary, 0, len(devs))
+	for _, d := range devs {
+		n := sessByDev[d.DeviceID]
+		out = append(out, deviceSummary{
+			Info:           d,
+			Online:         n > 0,
+			ActiveSessions: n,
+		})
+	}
+	return out
+}
+
+func (a *App) DeviceDetail(deviceID string) (any, bool) {
+	info, ok := a.devices.Get(deviceID)
+	active := a.sessions.ByDevice(deviceID)
+	if !ok && len(active) == 0 {
+		return nil, false
+	}
+	if !ok {
+		info = device.Info{DeviceID: deviceID}
+	}
+	return map[string]any{
+		"device":          info,
+		"online":          len(active) > 0,
+		"active_sessions": active,
+	}, true
+}
 
 func (a *App) Sessions() any { return a.sessions.List() }
 
@@ -163,9 +260,6 @@ func (a *App) TestProviders(ctx context.Context) map[string]any {
 
 	test := func(name string, fn func() error) {
 		start := time.Now()
-		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		_ = cctx
 		err := fn()
 		entry := map[string]any{"ok": err == nil, "latency_ms": float64(time.Since(start).Microseconds()) / 1000}
 		if err != nil {

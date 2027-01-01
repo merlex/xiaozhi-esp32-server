@@ -106,6 +106,10 @@ server:
 admin:
   enabled: true
   token: "admintoken"
+  settings_file: %q
+observability:
+  enabled: true
+  dir: %q
 chat:
   system_prompt: "test prompt"
   idle_timeout: "30s"
@@ -145,7 +149,7 @@ mqttudp:
     enabled: true
 log:
   level: "error"
-`, httpPort, wsPort, wsPort, filepath.Join(dir, "devices"), filepath.Join(dir, "devices", "registry.json"),
+`, httpPort, wsPort, wsPort, filepath.Join(dir, "admin", "settings.yaml"), filepath.Join(dir, "obs"), filepath.Join(dir, "devices"), filepath.Join(dir, "devices", "registry.json"),
 		mockURL, mockURL, mockURL, mqttEnabled, mqttPort, mqttPort, udpPort, udpPort)
 	path := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(path, []byte(cfg), 0o644); err != nil {

@@ -11,17 +11,19 @@ import (
 	"time"
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/netguard"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
 )
 
 // Option customizes a builtin Provider (primarily for tests).
 type Option func(*Provider)
 
-// WithHTTPClient overrides the HTTP client used by weather/news/search/radiobrowser lookups.
+// WithHTTPClient overrides both HTTP clients used by weather/news/search/radiobrowser lookups.
 func WithHTTPClient(c *http.Client) Option {
 	return func(p *Provider) {
 		if c != nil {
-			p.httpClient = c
+			p.publicClient = c
+			p.searchClient = c
 		}
 	}
 }
@@ -50,7 +52,8 @@ func WithRadioBrowserURL(base string) Option {
 // Provider exposes built-in tools configured from config.Config.
 type Provider struct {
 	cfg                 *config.Config
-	httpClient          *http.Client
+	publicClient        *http.Client
+	searchClient        *http.Client
 	weatherGeoBase      string
 	weatherForecastBase string
 	radioBrowserBase    string
@@ -58,9 +61,25 @@ type Provider struct {
 
 // NewProvider builds the built-in tools provider for cfg.
 func NewProvider(cfg *config.Config, opts ...Option) *Provider {
+	searchPolicy := netguard.Policy{
+		DialTimeout:                  8 * time.Second,
+		ClientTimeout:                8 * time.Second,
+		MaxRedirects:                 3,
+		DisallowCrossOriginRedirects: true,
+	}
+	if cfg != nil {
+		searchPolicy.AllowPrivate = cfg.Tools.Search.AllowPrivateEndpoints
+		searchPolicy.AllowedPrivateHosts = append([]string(nil), cfg.Tools.Search.AllowedPrivateHosts...)
+	}
 	p := &Provider{
-		cfg:                 cfg,
-		httpClient:          &http.Client{Timeout: 8 * time.Second},
+		cfg: cfg,
+		publicClient: netguard.NewClient(netguard.Policy{
+			AllowPrivate:  false,
+			DialTimeout:   8 * time.Second,
+			ClientTimeout: 8 * time.Second,
+			MaxRedirects:  3,
+		}),
+		searchClient:        netguard.NewClient(searchPolicy),
 		weatherGeoBase:      "https://geocoding-api.open-meteo.com",
 		weatherForecastBase: "https://api.open-meteo.com",
 		radioBrowserBase:    "https://de1.api.radio-browser.info",

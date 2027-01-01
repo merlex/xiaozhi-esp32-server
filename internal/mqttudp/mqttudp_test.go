@@ -120,6 +120,7 @@ func newHarness(t *testing.T) *harness {
 	t.Cleanup(func() {
 		cancel()
 		svc.Close()
+		deps.Devices.Flush()
 	})
 	return &harness{svc: svc, deps: deps, cfg: cfg, mqtt: cfg.MQTTUDP.MQTTListen, device: "aa:bb:cc:dd:ee:ff", mac: "aa_bb_cc_dd_ee_ff"}
 }

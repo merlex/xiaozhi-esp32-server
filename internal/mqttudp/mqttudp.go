@@ -241,11 +241,12 @@ func (s *Service) handleHello(c *mqttbroker.Client, raw []byte) {
 		Nonce:      protocol.NonceHex(connID),
 	}
 	opts := session.Options{
-		SessionID:  sid,
-		DeviceID:   c.DeviceID(),
-		ClientAddr: c.RemoteAddr(),
-		Cfg:        deps.Cfg,
-		Output:     &udpOutput{e: e},
+		SessionID:      sid,
+		DeviceID:       c.DeviceID(),
+		ClientAddr:     c.RemoteAddr(),
+		ConfigRevision: deps.Revision,
+		Cfg:            deps.Cfg,
+		Output:         &udpOutput{e: e},
 		Hello: session.TransportHello{
 			Transport:      "udp",
 			UDP:            udpInfo,
@@ -257,8 +258,10 @@ func (s *Service) handleHello(c *mqttbroker.Client, raw []byte) {
 		TTS:      deps.TTS,
 		Tools:    deps.Tools,
 		History:  deps.History,
+		Devices:  deps.Devices,
 		Registry: deps.Sessions,
 		Metrics:  deps.Metrics,
+		Obs:      deps.Obs,
 		Logger:   s.logger,
 		OnClose:  func(string) { releaseDeps() },
 	}
@@ -270,8 +273,8 @@ func (s *Service) handleHello(c *mqttbroker.Client, raw []byte) {
 	s.entries[connID] = e
 	s.byClient[c.ClientID()] = e
 	s.mu.Unlock()
-	deps.Sessions.Add(sid, c.DeviceID(), "udp")
-	deps.Devices.Touch(c.DeviceID(), c.RemoteAddr())
+	deps.Sessions.AddWithRevision(sid, c.DeviceID(), "udp", deps.Revision)
+	deps.Devices.TouchSession(c.DeviceID(), c.RemoteAddr(), "udp", deps.Revision)
 
 	ctx, cancel := context.WithCancel(s.ctx)
 	e.cancel = cancel

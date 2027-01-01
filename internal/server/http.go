@@ -165,22 +165,35 @@ func (h *HTTP) handleOTA(w http.ResponseWriter, r *http.Request) {
 	if clientID == "" {
 		clientID = deviceID
 	}
-	model := firstHeader(r, "device-model", "device_model", "model")
-	if model == "" && req.Board != nil {
-		model = req.Board.Type
+	obsModel := firstHeader(r, "device-model", "device_model", "model")
+	if obsModel == "" && req.Board != nil {
+		obsModel = strings.TrimSpace(req.Board.Type)
 	}
-	if model == "" {
-		model = req.Model
+	if obsModel == "" {
+		obsModel = strings.TrimSpace(req.Model)
 	}
+	model := obsModel
 	if model == "" {
 		model = "default"
 	}
-	version := firstHeader(r, "device-version", "device_version", "firmware-version", "app-version", "application-version")
-	if version == "" && req.Application != nil {
-		version = req.Application.Version
+	obsVersion := firstHeader(r, "device-version", "device_version", "firmware-version", "app-version", "application-version")
+	if obsVersion == "" && req.Application != nil {
+		obsVersion = strings.TrimSpace(req.Application.Version)
 	}
+	version := obsVersion
 	if version == "" {
 		version = "0.0.0"
+	}
+	if deps.Devices != nil {
+		regDeviceID := deviceID
+		if cfg.MQTTUDP.Enabled {
+			regDeviceID = strings.ReplaceAll(deviceID, ":", "_")
+		}
+		addr := r.RemoteAddr
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			addr = host
+		}
+		deps.Devices.ObserveOTA(regDeviceID, addr, obsModel, obsVersion)
 	}
 
 	resp := protocol.OTAResponse{

@@ -8,21 +8,99 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type fakeBackend struct {
-	reloads   int
-	reloadErr error
+	reloads    int
+	reloadErr  error
+	probeBlock chan struct{}
+	probeEnter chan struct{}
+	queryBlock chan struct{}
+	queryEnter chan struct{}
+	mu         sync.Mutex
+	lastPatch  string
+	lastTest   string
 }
 
 func (f *fakeBackend) Status() map[string]any {
 	return map[string]any{"version": "test", "active_sessions": 2}
 }
-func (f *fakeBackend) Devices() any  { return []map[string]any{{"device_id": "dev1"}} }
+func (f *fakeBackend) Devices() any {
+	return []map[string]any{{"device_id": "dev1", "online": true, "active_sessions": 1}}
+}
+func (f *fakeBackend) DeviceDetail(id string) (any, bool) {
+	if id == "dev1" {
+		return map[string]any{"device": map[string]any{"device_id": "dev1"}, "online": true}, true
+	}
+	return nil, false
+}
 func (f *fakeBackend) Sessions() any { return []map[string]any{{"session_id": "s1"}} }
 func (f *fakeBackend) MaskedConfig() any {
 	return map[string]any{"llm": map[string]any{"api_key": "***"}}
+}
+func (f *fakeBackend) GetSettings() any {
+	return map[string]any{"revision": "rev1", "editable_sections": []string{"mcp", "tools", "media"}}
+}
+func (f *fakeBackend) ValidateSettings(_ context.Context, body []byte) (any, int) {
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		return map[string]any{"ok": false, "error": "invalid json"}, http.StatusBadRequest
+	}
+	return map[string]any{"ok": true}, http.StatusOK
+}
+func (f *fakeBackend) PatchSettings(_ context.Context, body []byte) (any, int) {
+	f.mu.Lock()
+	f.lastPatch = string(body)
+	f.mu.Unlock()
+	if strings.Contains(string(body), "stale-rev") {
+		return map[string]any{"ok": false, "error": "conflict", "current_revision": "rev1"}, http.StatusConflict
+	}
+	return map[string]any{"ok": true, "revision": "rev2"}, http.StatusOK
+}
+func (f *fakeBackend) TestSetting(ctx context.Context, body []byte) (any, int) {
+	f.mu.Lock()
+	f.lastTest = string(body)
+	enter, block := f.probeEnter, f.probeBlock
+	f.mu.Unlock()
+	if enter != nil {
+		select {
+		case enter <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return map[string]any{"ok": false, "error": "canceled"}, http.StatusOK
+		}
+	}
+	return map[string]any{"ok": true, "type": "draft"}, http.StatusOK
+}
+func (f *fakeBackend) Events(ctx context.Context, q EventQuery) (any, int) {
+	f.mu.Lock()
+	enter, block := f.queryEnter, f.queryBlock
+	f.mu.Unlock()
+	if enter != nil {
+		select {
+		case enter <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return map[string]any{"items": []any{}, "error": "canceled"}, http.StatusOK
+		}
+	}
+	return map[string]any{"items": []any{}, "limit": q.Limit, "device_id": q.DeviceID}, http.StatusOK
+}
+func (f *fakeBackend) Statistics(_ context.Context, q StatsQuery) (any, int) {
+	return map[string]any{"bucket": q.Bucket, "device_id": q.DeviceID}, http.StatusOK
 }
 func (f *fakeBackend) TestProviders(context.Context) map[string]any {
 	return map[string]any{"llm": map[string]any{"ok": true}}
@@ -81,14 +159,56 @@ func TestAdminShellAndAuth(t *testing.T) {
 		t.Fatal("admin token must not be embedded into HTML")
 	}
 
-	// API without token -> 401.
-	resp, err = http.Get(srv.URL + "/admin/api/status")
+	// Path traversal on assets must be rejected.
+	resp, err = http.Get(srv.URL + "/admin/assets/../index.html")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("status without token = %d, want 401", resp.StatusCode)
+	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMovedPermanently {
+		t.Fatalf("asset traversal status = %d", resp.StatusCode)
+	}
+
+	// All embedded UI assets must be served with expected MIME types and contain no secrets.
+	assets := map[string]string{
+		"/admin/assets/styles.css":      "text/css",
+		"/admin/assets/api.js":          "application/javascript",
+		"/admin/assets/app.js":          "application/javascript",
+		"/admin/assets/i18n/index.js":   "application/javascript",
+		"/admin/assets/i18n/ru.js":      "application/javascript",
+		"/admin/assets/i18n/en.js":      "application/javascript",
+		"/admin/assets/tab-overview.js": "application/javascript",
+		"/admin/assets/tab-config.js":   "application/javascript",
+		"/admin/assets/tab-skills.js":   "application/javascript",
+		"/admin/assets/tab-devices.js":  "application/javascript",
+		"/admin/assets/tab-events.js":   "application/javascript",
+		"/admin/assets/tab-stats.js":    "application/javascript",
+	}
+	for p, wantCT := range assets {
+		r, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ab, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != 200 || !strings.Contains(r.Header.Get("Content-Type"), wantCT) {
+			t.Fatalf("asset %s: status=%d ct=%q", p, r.StatusCode, r.Header.Get("Content-Type"))
+		}
+		if strings.Contains(string(ab), "secret-token") {
+			t.Fatalf("asset %s leaked admin token", p)
+		}
+	}
+
+	// API without token -> 401.
+	for _, p := range []string{"/admin/api/status", "/admin/api/settings", "/admin/api/devices/dev1", "/admin/api/events", "/admin/api/statistics"} {
+		resp, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s without token = %d, want 401", p, resp.StatusCode)
+		}
 	}
 
 	// API with wrong token -> 401.
@@ -103,9 +223,16 @@ func TestAdminShellAndAuth(t *testing.T) {
 		t.Fatalf("status with wrong token = %d, want 401", resp.StatusCode)
 	}
 
-	do := func(method, path string) (int, map[string]any) {
-		req, _ := http.NewRequest(method, srv.URL+path, nil)
+	do := func(method, path string, payload string) (int, map[string]any) {
+		var rdr io.Reader
+		if payload != "" {
+			rdr = strings.NewReader(payload)
+		}
+		req, _ := http.NewRequest(method, srv.URL+path, rdr)
 		req.Header.Set("Authorization", "Bearer secret-token")
+		if payload != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -117,66 +244,126 @@ func TestAdminShellAndAuth(t *testing.T) {
 		return resp.StatusCode, m
 	}
 
-	if code, _ := do(http.MethodGet, "/admin/api/status"); code != 200 {
+	if code, _ := do(http.MethodGet, "/admin/api/status", ""); code != 200 {
 		t.Fatalf("status with token = %d", code)
 	}
-	if code, _ := do(http.MethodGet, "/admin/api/devices"); code != 200 {
+	if code, _ := do(http.MethodGet, "/admin/api/devices", ""); code != 200 {
 		t.Fatalf("devices = %d", code)
 	}
-	if code, _ := do(http.MethodGet, "/admin/api/sessions"); code != 200 {
+	if code, _ := do(http.MethodGet, "/admin/api/devices/dev1", ""); code != 200 {
+		t.Fatalf("device detail dev1 = %d", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/devices/missing", ""); code != 404 {
+		t.Fatalf("device detail missing = %d, want 404", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/sessions", ""); code != 200 {
 		t.Fatalf("sessions = %d", code)
 	}
-	code, cfg := do(http.MethodGet, "/admin/api/config")
-	if code != 200 {
+	if code, _ := do(http.MethodGet, "/admin/api/config", ""); code != 200 {
 		t.Fatalf("config = %d", code)
 	}
-	if raw, _ := json.Marshal(cfg); strings.Contains(string(raw), "api-key") && strings.Contains(string(raw), "sk-") {
-		t.Fatalf("config not masked: %s", raw)
+	if code, _ := do(http.MethodGet, "/admin/api/settings", ""); code != 200 {
+		t.Fatalf("settings GET = %d", code)
 	}
-	if code, _ := do(http.MethodGet, "/admin/api/reload"); code != http.StatusMethodNotAllowed {
+	if code, _ := do(http.MethodPatch, "/admin/api/settings", `{"expected_revision":"stale-rev"}`); code != 409 {
+		t.Fatalf("settings PATCH stale = %d, want 409", code)
+	}
+	if code, _ := do(http.MethodPatch, "/admin/api/settings", `{"expected_revision":"rev1"}`); code != 200 {
+		t.Fatalf("settings PATCH = %d, want 200", code)
+	}
+	if code, _ := do(http.MethodPatch, "/admin/api/settings", strings.Repeat("x", maxSettingsBodyBytes+10)); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("settings PATCH oversized = %d, want 413", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/settings/validate", `{}`); code != 200 {
+		t.Fatalf("settings validate = %d", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/settings/test", `{"type":"news","url":"https://example.com/rss"}`); code != 200 {
+		t.Fatalf("settings test = %d", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/events?limit=500", ""); code != 400 {
+		t.Fatalf("events invalid limit = %d, want 400", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/events?limit=25&device_id=dev1", ""); code != 200 {
+		t.Fatalf("events valid = %d", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/statistics?bucket=5m", ""); code != 400 {
+		t.Fatalf("stats invalid bucket = %d, want 400", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/statistics?bucket=1h&device_id=dev1", ""); code != 200 {
+		t.Fatalf("stats valid = %d", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/reload", ""); code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET reload = %d, want 405", code)
 	}
-	if code, _ := do(http.MethodPost, "/admin/api/reload"); code != 200 || b.reloads != 1 {
+	if code, _ := do(http.MethodPost, "/admin/api/reload", ""); code != 200 || b.reloads != 1 {
 		t.Fatalf("POST reload code=%d reloads=%d", code, b.reloads)
 	}
-	if code, _ := do(http.MethodPost, "/admin/api/providers/test"); code != 200 {
+	if code, _ := do(http.MethodPost, "/admin/api/providers/test", ""); code != 200 {
 		t.Fatalf("providers/test = %d", code)
 	}
-	if code, _ := do(http.MethodGet, "/admin/api/nope"); code != 404 {
+	if code, _ := do(http.MethodGet, "/admin/api/nope", ""); code != 404 {
 		t.Fatalf("unknown api = %d, want 404", code)
 	}
-	if code, _ := do(http.MethodGet, "/admin/api/mcp/servers"); code != 200 {
+	if code, _ := do(http.MethodGet, "/admin/api/mcp/servers", ""); code != 200 {
 		t.Fatalf("mcp/servers = %d", code)
 	}
-	if code, _ := do(http.MethodGet, "/admin/api/mcp/tools"); code != 200 {
+	if code, _ := do(http.MethodGet, "/admin/api/mcp/tools", ""); code != 200 {
 		t.Fatalf("mcp/tools = %d", code)
 	}
-	postJSON := func(path, payload string) int {
-		req, _ := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(payload))
-		req.Header.Set("Authorization", "Bearer secret-token")
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		return resp.StatusCode
-	}
-	if code := postJSON("/admin/api/mcp/test", `{"name":"unknown"}`); code != 404 {
+	if code, _ := do(http.MethodPost, "/admin/api/mcp/test", `{"name":"unknown"}`); code != 404 {
 		t.Fatalf("unknown tool test = %d, want 404", code)
 	}
-	if code := postJSON("/admin/api/mcp/test", `{"name":"builtin__play_radio"}`); code != 409 {
+	if code, _ := do(http.MethodPost, "/admin/api/mcp/test", `{"name":"builtin__play_radio"}`); code != 409 {
 		t.Fatalf("session-only tool test = %d, want 409", code)
 	}
-	if code := postJSON("/admin/api/mcp/test", `{"name":"mcp__fs__write_file","confirm":false}`); code != 409 {
+	if code, _ := do(http.MethodPost, "/admin/api/mcp/test", `{"name":"mcp__fs__write_file","confirm":false}`); code != 409 {
 		t.Fatalf("confirm missing tool test = %d, want 409", code)
 	}
-	if code := postJSON("/admin/api/mcp/test", `{"name":"mcp__fs__write_file","confirm":true}`); code != 200 {
+	if code, _ := do(http.MethodPost, "/admin/api/mcp/test", `{"name":"mcp__fs__write_file","confirm":true}`); code != 200 {
 		t.Fatalf("confirm true tool test = %d, want 200", code)
 	}
-	if code := postJSON("/admin/api/mcp/test", `{"name":"builtin__weather"}`); code != 200 {
+	if code, _ := do(http.MethodPost, "/admin/api/mcp/test", `{"name":"builtin__weather"}`); code != 200 {
 		t.Fatalf("weather tool test = %d, want 200", code)
 	}
+}
+
+func TestSettingsTestConcurrencyLimit(t *testing.T) {
+	srv, b := newAdminServer(t, "secret-token")
+	b.probeEnter = make(chan struct{}, maxConcurrentProbes+2)
+	b.probeBlock = make(chan struct{})
+
+	var wg sync.WaitGroup
+	for i := 0; i < maxConcurrentProbes; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/admin/api/settings/test", strings.NewReader(`{"type":"news"}`))
+			req.Header.Set("Authorization", "Bearer secret-token")
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+	}
+	for i := 0; i < maxConcurrentProbes; i++ {
+		select {
+		case <-b.probeEnter:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for probes to enter")
+		}
+	}
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/admin/api/settings/test", strings.NewReader(`{"type":"news"}`))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("5th concurrent probe = %d, want 429", resp.StatusCode)
+	}
+	close(b.probeBlock)
+	wg.Wait()
 }
 
 func TestAdminRateLimit(t *testing.T) {
@@ -207,4 +394,63 @@ func TestAdminRateLimit(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("valid token after failures: %d", resp.StatusCode)
 	}
+}
+
+func TestHistoryQueryLimitsAndConcurrency(t *testing.T) {
+	srv, b := newAdminServer(t, "secret-token")
+	doGet := func(path string) int {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer secret-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	cases := []string{
+		"/admin/api/events?from=2026-12-31T10:00:00Z&to=2026-12-31T09:00:00Z",
+		"/admin/api/events?from=2026-11-01T00:00:00Z&to=2026-12-31T00:00:00Z",
+		"/admin/api/events?level=verbose",
+		"/admin/api/events?device_id=" + strings.Repeat("d", maxFilterLen+1),
+		"/admin/api/events?session_id=" + strings.Repeat("s", maxFilterLen+1),
+		"/admin/api/events?kind=" + strings.Repeat("k", maxKindLen+1),
+		"/admin/api/events?cursor=" + strings.Repeat("c", maxCursorLen+1),
+		"/admin/api/statistics?from=2026-12-31T10:00:00Z&to=2026-12-31T09:00:00Z",
+		"/admin/api/statistics?from=2026-11-01T00:00:00Z&to=2026-12-31T00:00:00Z",
+		"/admin/api/statistics?device_id=" + strings.Repeat("d", maxFilterLen+1),
+	}
+	for _, p := range cases {
+		if code := doGet(p); code != http.StatusBadRequest {
+			t.Fatalf("%s = %d, want 400", p, code)
+		}
+	}
+
+	// Concurrency cap (maxConcurrentQueries -> 429).
+	b.queryEnter = make(chan struct{}, maxConcurrentQueries+2)
+	b.queryBlock = make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < maxConcurrentQueries; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = doGet("/admin/api/events?limit=10")
+		}()
+	}
+	for i := 0; i < maxConcurrentQueries; i++ {
+		select {
+		case <-b.queryEnter:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for history queries to enter")
+		}
+	}
+	if code := doGet("/admin/api/events?limit=10"); code != http.StatusTooManyRequests {
+		t.Fatalf("events over concurrency limit = %d, want 429", code)
+	}
+	if code := doGet("/admin/api/statistics?bucket=1h"); code != http.StatusTooManyRequests {
+		t.Fatalf("statistics over concurrency limit = %d, want 429", code)
+	}
+	close(b.queryBlock)
+	wg.Wait()
 }

@@ -79,6 +79,7 @@ func newWSForTest(t *testing.T, mutate func(*config.Config)) (*WS, *xruntime.Dep
 	srv := httptest.NewServer(ws.Handler())
 	t.Cleanup(func() {
 		srv.Close()
+		deps.Devices.Flush()
 	})
 	return ws, deps, srv
 }

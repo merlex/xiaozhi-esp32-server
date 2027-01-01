@@ -11,6 +11,8 @@
 | GET | `/admin/` | HTML-оболочка админки (если админка включена, иначе 404) |
 | * | `/admin/api/*` | JSON API под `Authorization: Bearer <admin.token>` |
 
+Контракт админки: [ADMIN_API.md](ADMIN_API.md). Endpoint URL редактируемых настроек не допускают встроенные логин/пароль; MCP авторизация задаётся секретными headers. Курсор событий стабилен при append. Статистика учитывает сбой/таймаут TTS как `error`/`timeout` логического обращения; сообщения `tts start`/`tts stop` передаются по прежним правилам для WebSocket и MQTT+UDP.
+
 ### OTA `POST /xiaozhi/ota/`
 
 Заголовки: `device-id` (обязателен), `client-id` (по умолчанию = device-id), `device-model`/`model` (или `board.type`/`model` из тела); версия — `device-version`/`application.version` (по умолчанию `0.0.0`). Тело — JSON (опционально).
@@ -44,6 +46,7 @@
 
 `mac_safe` — `device-id`, в котором `:` заменено на `_`; `model_safe` — `device-model`, где `:` и пробел заменены на `_`.
 Пароль MQTT подписывается при непустом `mqttudp.signature_key` **независимо** от `server.auth.enabled`.
+Для отображения в админ-панели сервер сохраняет в `device.Registry` только **фактически переданные** в OTA модель и версию прошивки (значения по умолчанию `"default"`/`"0.0.0"` в реестр не записываются), не увеличивая счётчик сессий; при `mqttudp.enabled: true` используется ключ `mac_safe` для корреляции с MQTT+UDP-сессиями. Из `hello` сохраняются только согласованные `audio_params` и флаги `features` (`aec`, `mcp`, `udp_probe`), без сырых payload и секретов. Wire-формат сообщений не изменён.
 
 Токен WebSocket (upstream HMAC, не JWT):
 
