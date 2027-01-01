@@ -61,6 +61,10 @@ server:
 admin:
   enabled: true
   token: "loadtoken"
+  settings_file: %q
+observability:
+  enabled: true
+  dir: %q
 chat:
   system_prompt: "load test"
   idle_timeout: "120s"
@@ -88,7 +92,7 @@ tts:
     response_format: "pcm"
 log:
   level: "error"
-`, httpPort, wsPort, wsPort, filepath.Join(dir, "devices"), filepath.Join(dir, "devices", "registry.json"),
+`, httpPort, wsPort, wsPort, filepath.Join(dir, "admin", "settings.yaml"), filepath.Join(dir, "obs"), filepath.Join(dir, "devices"), filepath.Join(dir, "devices", "registry.json"),
 		provSrv.URL, provSrv.URL, provSrv.URL)
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {

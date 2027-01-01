@@ -29,14 +29,26 @@ type resolvedTool struct {
 	callName string
 }
 
+// CallObserver receives safe per-invocation metadata after a tool call finishes
+// (never arguments or result contents).
+type CallObserver func(call CallContext, toolName string, dur time.Duration, isErr bool)
+
 // Registry aggregates one or more tool Providers and enforces namespacing,
 // allowlist filtering, confirm flags, timeouts, output truncation, and safe logging.
 type Registry struct {
 	cfg       config.MCPConfig
 	logger    *slog.Logger
 	metrics   *metrics.Metrics
+	observer  CallObserver
 	providers []Provider
 	confirm   map[string]struct{}
+}
+
+// SetObserver installs an optional callback invoked after each tool call.
+func (r *Registry) SetObserver(fn CallObserver) {
+	if r != nil {
+		r.observer = fn
+	}
 }
 
 // NewRegistry builds a Registry over the provided providers.
@@ -82,6 +94,7 @@ func (r *Registry) WithExtra(extra ...Provider) *Registry {
 		cfg:       r.cfg,
 		logger:    r.logger,
 		metrics:   r.metrics,
+		observer:  r.observer,
 		providers: ps,
 		confirm:   r.confirm,
 	}
@@ -266,6 +279,10 @@ func (c *Catalog) Call(ctx context.Context, call CallContext, name string, args 
 		if err != nil || res.IsError {
 			r.metrics.ToolErrors.Add(1)
 		}
+	}
+
+	if r.observer != nil {
+		r.observer(call, rt.def.Name, dur, err != nil || res.IsError)
 	}
 
 	maxBytes := r.cfg.ResultMaxBytes

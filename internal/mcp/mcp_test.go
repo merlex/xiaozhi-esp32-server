@@ -18,6 +18,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/netguard"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
 )
 
@@ -173,7 +174,7 @@ func TestHTTPClientJSONAndSSEAndSessionID(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cli := NewHTTPClient(srv.URL, map[string]string{"Authorization": "Bearer secret"}, 5*time.Second)
+	cli := NewHTTPClientWithPolicy(srv.URL, map[string]string{"Authorization": "Bearer secret"}, 5*time.Second, netguard.Policy{AllowPrivate: true})
 	defer cli.Close()
 	if err := cli.Initialize(context.Background()); err != nil {
 		t.Fatalf("Initialize: %v", err)
@@ -323,6 +324,7 @@ func TestManagerHTTPDisconnectClearsToolsAndReconnects(t *testing.T) {
 
 	cfg := config.Default().MCP
 	cfg.Enabled = true
+	cfg.AllowPrivateEndpoints = true
 	cfg.ToolTimeout = config.Duration(2 * time.Second)
 	cfg.Servers = []config.MCPServerConfig{{
 		Name: "http1", Transport: "http", URL: srv.URL, Enabled: true,

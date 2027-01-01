@@ -115,8 +115,18 @@ When `mqttudp` is enabled, OTA returns an `mqtt` block (`endpoint`, `client_id`,
 
 Set `admin.enabled: true` and configure `admin.token` (or the `XIAOZHI_ADMIN_TOKEN` env var). Open `http://<server>:8003/admin/` and enter the token — it is stored in `sessionStorage` and sent only via `Authorization: Bearer` to `/admin/api/*`.
 
-API endpoints: `GET /admin/api/status`, `/devices`, `/sessions`, `/config`, `/mcp/servers`, `/mcp/tools`; `POST /admin/api/providers/test`, `/mcp/test`, `/reload`.
-Hot-reload (no restart): `chat.system_prompt`, `chat` timeouts, `chat.abort_late_window`, `chat.clean_tts_text`, history limits, `chat.barge_in`, `mcp`/`tools`/`media` config snapshots, and `log.level` apply to new sessions; existing sessions keep their config snapshot via reference-counted `runtime.Provider.Acquire()`. Ports, transports, and listeners require a restart.
+The embedded tabbed admin UI (Russian/English switcher stored in `localStorage`, extensible via `internal/admin/web/assets/i18n/`, no external CDN, single pure-Go binary) includes:
+- **Обзор** (Overview) — uptime, RSS/heap/goroutines since startup, online devices & active sessions, provider probe, YAML reload.
+- **Настройки сервера** (Server Config) — read-only structured view of all sections with masked secrets, origin badges (`default`/`yaml`/`overlay`/`env`), and startup-captured vs reloadable/restart-required badges.
+- **Навыки и расширения** (Skills & Extensions) — unified list and **«Добавить элемент»** workflow for RSS/Atom news feeds, local MP3 radio stations (`media.stations` + `media.radio_browser_enabled` fallback), Open-Meteo weather, Tavily/Yandex search, and HTTP MCP connections (`stdio` servers are read-only via base YAML per Q3). Includes draft diagnostics (`POST /admin/api/settings/test`) without saving or returning secrets, secret `keep/set/delete` controls, and revision conflict (`409`) recovery: the panel reloads fresh settings and reapplies the user's draft via keyed operations (`feed_ops`/`station_ops`, field-level MCP patches) without overwriting concurrent changes.
+- **Устройства** (Devices) — known vs online devices, OTA model/firmware metadata (only actually supplied values, never defaults), `hello` audio/capability metadata, active sessions with `config_revision`.
+- **Журнал** (Events) & **Статистика** (Statistics) — bounded structured diagnostic events (no dialogue text, audio, tool arguments, or secrets) and UTC hourly aggregates with `requested`/`effective` boundaries, retention (`7 days` / `100 MiB` default, configurable under `observability.*`), and drop/completeness indicators.
+
+Settings saved via the panel are stored atomically in `admin.settings_file` (`data/admin/settings.yaml` by default, mode `0600`) without modifying the base YAML (works with Docker `:ro` config mounts). Precedence: `defaults -> base YAML -> overlay -> XIAOZHI_* env -> Validate`. Changes apply to **new sessions**; existing sessions retain their previous snapshot via reference-counted `runtime.Provider.Acquire()`. If the overlay file becomes corrupted, the server fails explicitly with a recovery message (restore from backup or remove the broken file and reload); `-healthcheck` reads the base YAML only.
+
+Full API contract: [`docs/ADMIN_API.md`](docs/ADMIN_API.md).
+
+Editable endpoint URLs reject embedded usernames/passwords, including in base YAML and overlays; move MCP authentication to secret `headers.Authorization`. Event pagination stays stable as the journal grows, and statistics read a consistent snapshot during disk flushes. TTS errors/timeouts count as failed/timed-out turns even if later sentences succeed or the turn resumes after confirmation.
 
 ## Deploying to Raspberry Pi
 

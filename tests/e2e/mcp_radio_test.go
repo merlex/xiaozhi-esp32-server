@@ -33,6 +33,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
 	"github.com/merlex/xiaozhi-esp32-server/internal/mqttclient"
 	"github.com/merlex/xiaozhi-esp32-server/internal/mqttudp"
+	"github.com/merlex/xiaozhi-esp32-server/internal/netguard"
 	"github.com/merlex/xiaozhi-esp32-server/internal/protocol"
 	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
 	"github.com/merlex/xiaozhi-esp32-server/internal/server"
@@ -72,6 +73,10 @@ server:
 admin:
   enabled: true
   token: "admintoken"
+  settings_file: %q
+observability:
+  enabled: true
+  dir: %q
 chat:
   system_prompt: "test prompt"
   idle_timeout: "30s"
@@ -113,7 +118,7 @@ mqttudp:
   udp_timeout: "5s"
 log:
   level: error
-`, httpPort, wsPort, wsPort, dir, filepath.Join(dir, "registry.json"), mock.URL, mock.URL, mock.URL, mqttEnabled, mqttPort, mqttPort, udpPort, udpPort)
+`, httpPort, wsPort, wsPort, filepath.Join(dir, "admin", "settings.yaml"), filepath.Join(dir, "obs"), dir, filepath.Join(dir, "registry.json"), mock.URL, mock.URL, mock.URL, mqttEnabled, mqttPort, mqttPort, udpPort, udpPort)
 	cfgPath := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
@@ -438,7 +443,10 @@ func TestE2EOnlineRadioWSAndMQTT(t *testing.T) {
 			cfg.Chat.RegistryFile = filepath.Join(t.TempDir(), "reg.json")
 
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-			bp := builtin.NewProvider(cfg, builtin.WithRadioBrowserURL(mediaSrv.URL))
+			bp := builtin.NewProvider(cfg,
+				builtin.WithRadioBrowserURL(mediaSrv.URL),
+				builtin.WithHTTPClient(netguard.NewClient(netguard.Policy{AllowPrivate: true, DialTimeout: 5 * time.Second, ClientTimeout: 5 * time.Second})),
+			)
 			deps, err := xruntime.Build(cfg, logger, dialog.NewStore(cfg.Chat.HistoryDir), device.NewRegistry(cfg.Chat.RegistryFile), sessionreg.New(), metrics.New(), xruntime.WithToolProviders(bp))
 			if err != nil {
 				t.Fatal(err)

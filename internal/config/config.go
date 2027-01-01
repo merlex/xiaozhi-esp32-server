@@ -1,13 +1,18 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/merlex/xiaozhi-esp32-server/internal/netguard"
 )
 
 // Duration is a time.Duration that unmarshals from "120s" / "5m" or integer seconds.
@@ -37,9 +42,40 @@ func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
 
 func (d Duration) D() time.Duration { return time.Duration(d) }
 
+func (d Duration) MarshalYAML() (any, error) {
+	return time.Duration(d).String(), nil
+}
+
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		if strings.TrimSpace(s) == "" {
+			*d = 0
+			return nil
+		}
+		v, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("invalid duration %q: %w", s, err)
+		}
+		*d = Duration(v)
+		return nil
+	}
+	var i int64
+	if err := json.Unmarshal(b, &i); err == nil {
+		*d = Duration(time.Duration(i) * time.Second)
+		return nil
+	}
+	return fmt.Errorf("invalid duration: %s", string(b))
+}
+
 type AdminConfig struct {
-	Enabled bool   `yaml:"enabled"`
-	Token   string `yaml:"token"`
+	Enabled      bool   `yaml:"enabled"`
+	Token        string `yaml:"token"`
+	SettingsFile string `yaml:"settings_file"`
 }
 
 // AdminEnabled reports whether the built-in admin UI/API is enabled.
@@ -48,18 +84,19 @@ func (c *Config) AdminEnabled() bool {
 }
 
 type Config struct {
-	Server  ServerConfig  `yaml:"server"`
-	Admin   AdminConfig   `yaml:"admin"`
-	Chat    ChatConfig    `yaml:"chat"`
-	VAD     VADConfig     `yaml:"vad"`
-	ASR     ASRConfig     `yaml:"asr"`
-	LLM     LLMConfig     `yaml:"llm"`
-	TTS     TTSConfig     `yaml:"tts"`
-	MCP     MCPConfig     `yaml:"mcp"`
-	Tools   ToolsConfig   `yaml:"tools"`
-	Media   MediaConfig   `yaml:"media"`
-	MQTTUDP MQTTUDPConfig `yaml:"mqttudp"`
-	Log     LogConfig     `yaml:"log"`
+	Server        ServerConfig        `yaml:"server"`
+	Admin         AdminConfig         `yaml:"admin"`
+	Chat          ChatConfig          `yaml:"chat"`
+	VAD           VADConfig           `yaml:"vad"`
+	ASR           ASRConfig           `yaml:"asr"`
+	LLM           LLMConfig           `yaml:"llm"`
+	TTS           TTSConfig           `yaml:"tts"`
+	MCP           MCPConfig           `yaml:"mcp"`
+	Tools         ToolsConfig         `yaml:"tools"`
+	Media         MediaConfig         `yaml:"media"`
+	Observability ObservabilityConfig `yaml:"observability"`
+	MQTTUDP       MQTTUDPConfig       `yaml:"mqttudp"`
+	Log           LogConfig           `yaml:"log"`
 }
 
 type ServerConfig struct {
@@ -197,15 +234,17 @@ type UDPProbeConfig struct {
 }
 
 type MCPConfig struct {
-	Enabled        bool              `yaml:"enabled"`
-	MaxRounds      int               `yaml:"max_rounds"`
-	ToolTimeout    Duration          `yaml:"tool_timeout"`
-	ConfirmTimeout Duration          `yaml:"confirm_timeout"`
-	ResultMaxBytes int               `yaml:"result_max_bytes"`
-	AllowedTools   []string          `yaml:"allowed_tools"`
-	ConfirmTools   []string          `yaml:"confirm_tools"`
-	Device         MCPDeviceConfig   `yaml:"device"`
-	Servers        []MCPServerConfig `yaml:"servers"`
+	Enabled               bool              `yaml:"enabled"`
+	MaxRounds             int               `yaml:"max_rounds"`
+	ToolTimeout           Duration          `yaml:"tool_timeout"`
+	ConfirmTimeout        Duration          `yaml:"confirm_timeout"`
+	ResultMaxBytes        int               `yaml:"result_max_bytes"`
+	AllowedTools          []string          `yaml:"allowed_tools"`
+	ConfirmTools          []string          `yaml:"confirm_tools"`
+	Device                MCPDeviceConfig   `yaml:"device"`
+	AllowPrivateEndpoints bool              `yaml:"allow_private_endpoints"`
+	AllowedPrivateHosts   []string          `yaml:"allowed_private_hosts"`
+	Servers               []MCPServerConfig `yaml:"servers"`
 }
 
 type MCPDeviceConfig struct {
@@ -242,17 +281,38 @@ type NewsToolConfig struct {
 }
 
 type SearchToolConfig struct {
-	Provider string `yaml:"provider"`  // "" | tavily | yandex
-	APIKey   string `yaml:"api_key"`   // or XIAOZHI_TOOLS_SEARCH_API_KEY
-	FolderID string `yaml:"folder_id"` // required for yandex Search API v2 (or XIAOZHI_TOOLS_SEARCH_FOLDER_ID)
-	BaseURL  string `yaml:"base_url"`
+	Provider              string   `yaml:"provider"`  // "" | tavily | yandex
+	APIKey                string   `yaml:"api_key"`   // or XIAOZHI_TOOLS_SEARCH_API_KEY
+	FolderID              string   `yaml:"folder_id"` // required for yandex Search API v2 (or XIAOZHI_TOOLS_SEARCH_FOLDER_ID)
+	BaseURL               string   `yaml:"base_url"`
+	AllowPrivateEndpoints bool     `yaml:"allow_private_endpoints"`
+	AllowedPrivateHosts   []string `yaml:"allowed_private_hosts"`
+}
+
+type RadioStationConfig struct {
+	ID      string   `yaml:"id" json:"id"`
+	Name    string   `yaml:"name" json:"name"`
+	URL     string   `yaml:"url" json:"url"`
+	Aliases []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	Enabled bool     `yaml:"enabled" json:"enabled"`
 }
 
 type MediaConfig struct {
-	Enabled             bool     `yaml:"enabled"`
-	MaxMinutes          int      `yaml:"max_minutes"`
-	StreamTimeout       Duration `yaml:"stream_timeout"`
-	AllowPrivateStreams bool     `yaml:"allow_private_streams"`
+	Enabled             bool                 `yaml:"enabled"`
+	MaxMinutes          int                  `yaml:"max_minutes"`
+	StreamTimeout       Duration             `yaml:"stream_timeout"`
+	AllowPrivateStreams bool                 `yaml:"allow_private_streams"`
+	RadioBrowserEnabled bool                 `yaml:"radio_browser_enabled"`
+	Stations            []RadioStationConfig `yaml:"stations"`
+}
+
+type ObservabilityConfig struct {
+	Enabled       bool     `yaml:"enabled"`
+	Dir           string   `yaml:"dir"`
+	RetentionDays int      `yaml:"retention_days"`
+	MaxBytes      int64    `yaml:"max_bytes"`
+	FlushInterval Duration `yaml:"flush_interval"`
+	QueueSize     int      `yaml:"queue_size"`
 }
 
 type LogConfig struct {
@@ -268,6 +328,9 @@ func Default() *Config {
 			WSListen:       "0.0.0.0:8000",
 			TimezoneOffset: 8,
 			Auth:           AuthConfig{ExpireSeconds: 2592000},
+		},
+		Admin: AdminConfig{
+			SettingsFile: "data/admin/settings.yaml",
 		},
 		Chat: ChatConfig{
 			SystemPrompt:       "You are a friendly voice assistant. Reply briefly (1-2 sentences) in the user's language using plain speakable text only: no emojis, markdown, lists, asterisks, or action/emotion notes in parentheses. Never say you are a text model. If the question is unclear, ask a short clarifying question.",
@@ -362,6 +425,15 @@ func Default() *Config {
 			MaxMinutes:          30,
 			StreamTimeout:       Duration(10 * time.Second),
 			AllowPrivateStreams: false,
+			RadioBrowserEnabled: true,
+		},
+		Observability: ObservabilityConfig{
+			Enabled:       true,
+			Dir:           "data/observability",
+			RetentionDays: 7,
+			MaxBytes:      100 * 1024 * 1024,
+			FlushInterval: Duration(5 * time.Second),
+			QueueSize:     2048,
 		},
 		MQTTUDP: MQTTUDPConfig{
 			MQTTListen:       "0.0.0.0:1883",
@@ -379,38 +451,65 @@ func Default() *Config {
 
 // Load reads config from path, applying defaults and env overrides.
 func Load(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
+	return LoadBase(path)
+}
+
+// LoadBase reads the base YAML config without applying any admin settings overlay.
+func LoadBase(path string) (*Config, error) {
+	cfg, _, err := ReadBase(path)
 	if err != nil {
-		return nil, fmt.Errorf("read config: %w", err)
+		return nil, err
 	}
-	cfg := Default()
-	if err := yaml.Unmarshal(raw, cfg); err != nil {
-		return nil, fmt.Errorf("parse config: %w", err)
-	}
-	applyEnv(cfg)
+	ApplyEnv(cfg)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
 }
 
-func applyEnv(c *Config) {
-	set := func(dst *string, key string) {
-		if v := os.Getenv(key); v != "" {
+// ReadBase reads defaults + base YAML from path without applying env overrides or validation.
+// It returns the parsed config and the raw YAML bytes read from disk.
+func ReadBase(path string) (*Config, []byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read config: %w", err)
+	}
+	cfg := Default()
+	if err := yaml.Unmarshal(raw, cfg); err != nil {
+		return nil, nil, fmt.Errorf("parse config: %w", err)
+	}
+	return cfg, raw, nil
+}
+
+// ApplyEnv applies supported XIAOZHI_* environment variable overrides and returns
+// the set of dotted config field names that were overridden.
+func ApplyEnv(c *Config) map[string]bool {
+	locked := map[string]bool{}
+	set := func(dst *string, envKey, field string) {
+		if v := os.Getenv(envKey); v != "" {
 			*dst = v
+			locked[field] = true
 		}
 	}
-	set(&c.Server.Auth.Secret, "XIAOZHI_SERVER_AUTH_SECRET")
-	set(&c.ASR.OpenAIHTTP.BaseURL, "XIAOZHI_ASR_BASE_URL")
-	set(&c.ASR.OpenAIHTTP.APIKey, "XIAOZHI_ASR_API_KEY")
-	set(&c.ASR.OpenAIHTTP.Model, "XIAOZHI_ASR_MODEL")
-	set(&c.ASR.OpenAIHTTP.Language, "XIAOZHI_ASR_LANGUAGE")
-	set(&c.LLM.OpenAI.APIKey, "XIAOZHI_LLM_API_KEY")
-	set(&c.TTS.OpenAI.APIKey, "XIAOZHI_TTS_API_KEY")
-	set(&c.Tools.Search.APIKey, "XIAOZHI_TOOLS_SEARCH_API_KEY")
-	set(&c.Tools.Search.FolderID, "XIAOZHI_TOOLS_SEARCH_FOLDER_ID")
-	set(&c.MQTTUDP.SignatureKey, "XIAOZHI_MQTT_SIGNATURE_KEY")
-	set(&c.Admin.Token, "XIAOZHI_ADMIN_TOKEN")
+	set(&c.Server.Auth.Secret, "XIAOZHI_SERVER_AUTH_SECRET", "server.auth.secret")
+	set(&c.ASR.OpenAIHTTP.BaseURL, "XIAOZHI_ASR_BASE_URL", "asr.openai_http.base_url")
+	set(&c.ASR.OpenAIHTTP.APIKey, "XIAOZHI_ASR_API_KEY", "asr.openai_http.api_key")
+	set(&c.ASR.OpenAIHTTP.Model, "XIAOZHI_ASR_MODEL", "asr.openai_http.model")
+	set(&c.ASR.OpenAIHTTP.Language, "XIAOZHI_ASR_LANGUAGE", "asr.openai_http.language")
+	set(&c.LLM.OpenAI.APIKey, "XIAOZHI_LLM_API_KEY", "llm.openai.api_key")
+	set(&c.TTS.OpenAI.APIKey, "XIAOZHI_TTS_API_KEY", "tts.openai.api_key")
+	set(&c.Tools.Search.APIKey, "XIAOZHI_TOOLS_SEARCH_API_KEY", "tools.search.api_key")
+	set(&c.Tools.Search.FolderID, "XIAOZHI_TOOLS_SEARCH_FOLDER_ID", "tools.search.folder_id")
+	set(&c.MQTTUDP.SignatureKey, "XIAOZHI_MQTT_SIGNATURE_KEY", "mqttudp.signature_key")
+	set(&c.Admin.Token, "XIAOZHI_ADMIN_TOKEN", "admin.token")
+	return locked
+}
+
+var stationIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+func validateHTTPURL(raw string) error {
+	_, err := netguard.ParseURL(raw)
+	return err
 }
 
 // Validate checks configuration invariants.
@@ -544,12 +643,45 @@ func (c *Config) Validate() error {
 			if strings.TrimSpace(s.URL) == "" {
 				return fmt.Errorf("mcp.servers[%s].url is required for http transport", s.Name)
 			}
+			if err := validateHTTPURL(s.URL); err != nil {
+				return fmt.Errorf("mcp.servers[%s].url: %w", s.Name, err)
+			}
+			if len(s.Headers) > 0 {
+				canonHeaders := make(map[string]string, len(s.Headers))
+				for k, v := range s.Headers {
+					tk := strings.TrimSpace(k)
+					if tk == "" {
+						return fmt.Errorf("mcp.servers[%s].headers: header name must not be empty", s.Name)
+					}
+					ck := http.CanonicalHeaderKey(tk)
+					if _, dup := canonHeaders[ck]; dup {
+						return fmt.Errorf("mcp.servers[%s].headers: duplicate header name %q (case-insensitive)", s.Name, ck)
+					}
+					canonHeaders[ck] = v
+				}
+				s.Headers = canonHeaders
+			}
 		default:
 			return fmt.Errorf("mcp.servers[%s].transport must be \"stdio\" or \"http\", got %q", s.Name, s.Transport)
 		}
 	}
 	if c.Tools.News.MaxItems < 1 {
 		return fmt.Errorf("tools.news.max_items must be >= 1")
+	}
+	seenFeeds := make(map[string]struct{}, len(c.Tools.News.Feeds))
+	for i := range c.Tools.News.Feeds {
+		f := strings.TrimSpace(c.Tools.News.Feeds[i])
+		if f == "" {
+			return fmt.Errorf("tools.news.feeds[%d] must not be empty", i)
+		}
+		if err := validateHTTPURL(f); err != nil {
+			return fmt.Errorf("tools.news.feeds[%d]: %w", i, err)
+		}
+		if _, dup := seenFeeds[f]; dup {
+			return fmt.Errorf("duplicate news feed URL %q", f)
+		}
+		seenFeeds[f] = struct{}{}
+		c.Tools.News.Feeds[i] = f
 	}
 	c.Tools.Search.Provider = strings.ToLower(strings.TrimSpace(c.Tools.Search.Provider))
 	switch c.Tools.Search.Provider {
@@ -564,6 +696,12 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("tools.search.provider must be \"\", \"tavily\" or \"yandex\", got %q", c.Tools.Search.Provider)
 	}
+	if bu := strings.TrimSpace(c.Tools.Search.BaseURL); bu != "" {
+		if err := validateHTTPURL(bu); err != nil {
+			return fmt.Errorf("tools.search.base_url: %w", err)
+		}
+		c.Tools.Search.BaseURL = bu
+	}
 	if c.Media.MaxMinutes < 0 || c.Media.StreamTimeout.D() < 0 {
 		return fmt.Errorf("media limits must be non-negative")
 	}
@@ -573,6 +711,57 @@ func (c *Config) Validate() error {
 		}
 		if c.Media.StreamTimeout.D() <= 0 {
 			return fmt.Errorf("media.stream_timeout must be > 0 when media.enabled is true")
+		}
+	}
+	seenStations := make(map[string]struct{}, len(c.Media.Stations))
+	for i := range c.Media.Stations {
+		st := &c.Media.Stations[i]
+		st.ID = strings.TrimSpace(st.ID)
+		st.Name = strings.TrimSpace(st.Name)
+		st.URL = strings.TrimSpace(st.URL)
+		if !stationIDRe.MatchString(st.ID) {
+			return fmt.Errorf("media.stations[%d].id must match ^[a-zA-Z0-9_-]{1,64}$", i)
+		}
+		if _, dup := seenStations[st.ID]; dup {
+			return fmt.Errorf("duplicate media station id %q", st.ID)
+		}
+		seenStations[st.ID] = struct{}{}
+		if st.Name == "" {
+			return fmt.Errorf("media.stations[%s].name is required", st.ID)
+		}
+		if err := validateHTTPURL(st.URL); err != nil {
+			return fmt.Errorf("media.stations[%s].url: %w", st.ID, err)
+		}
+		if len(st.Aliases) > 0 {
+			cleaned := make([]string, 0, len(st.Aliases))
+			seenAlias := make(map[string]struct{}, len(st.Aliases))
+			for _, a := range st.Aliases {
+				a = strings.TrimSpace(a)
+				if a == "" {
+					continue
+				}
+				la := strings.ToLower(a)
+				if _, dup := seenAlias[la]; dup {
+					continue
+				}
+				seenAlias[la] = struct{}{}
+				cleaned = append(cleaned, a)
+			}
+			st.Aliases = cleaned
+		}
+	}
+	if c.Observability.Enabled {
+		if c.Observability.RetentionDays < 1 {
+			return fmt.Errorf("observability.retention_days must be >= 1")
+		}
+		if c.Observability.MaxBytes < 1024*1024 {
+			return fmt.Errorf("observability.max_bytes must be >= 1048576")
+		}
+		if c.Observability.FlushInterval.D() < 100*time.Millisecond {
+			return fmt.Errorf("observability.flush_interval must be >= 100ms")
+		}
+		if c.Observability.QueueSize < 64 {
+			return fmt.Errorf("observability.queue_size must be >= 64")
 		}
 	}
 	if c.MQTTUDP.Enabled {

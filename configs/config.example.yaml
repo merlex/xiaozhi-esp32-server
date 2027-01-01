@@ -17,9 +17,10 @@ server:
     expire_seconds: 2592000      # 30 days
     allowed_devices: []          # devices listed here are allowed without a token
 
-admin:                           # built-in lightweight admin at /admin/ (disabled if token empty)
+admin:                           # built-in tabbed admin UI at /admin/ (disabled if token empty)
   enabled: true
   token: ""                      # set a secret token to enable
+  settings_file: "data/admin/settings.yaml" # admin-managed overlay (base YAML is never overwritten)
 
 log:
   level: "info"                  # debug | info | warn | error (hot-reloadable)
@@ -126,6 +127,8 @@ mcp:                             # MCP / tool calling (disabled by default)
   device:
     enabled: true                # active only when mcp.enabled is true
     timeout: "5s"
+  allow_private_endpoints: false # base YAML only: allow HTTP MCP endpoints on loopback/private IPs
+  allowed_private_hosts: []      # base YAML only: optional exact hostnames, IPs, or CIDRs
   servers:
     - name: filesystem
       transport: stdio           # stdio | http
@@ -139,8 +142,8 @@ mcp:                             # MCP / tool calling (disabled by default)
         - mcp__filesystem__edit_file
     - name: search
       transport: http
-      url: "https://mcp.example.com/mcp"
-      headers: {}
+      url: "https://mcp.example.com/mcp" # no user:password@host; also enforced for panel-editable URLs
+      headers: {}                # authentication belongs here (e.g. Authorization), values are secret
       enabled: false
       confirm_tools: []
 
@@ -156,9 +159,21 @@ tools:
     api_key: ""                  # or XIAOZHI_TOOLS_SEARCH_API_KEY
     folder_id: ""                # required for yandex Search API v2 (or XIAOZHI_TOOLS_SEARCH_FOLDER_ID)
     base_url: ""                 # optional endpoint override
+    allow_private_endpoints: false # base YAML only: allow search endpoint on loopback/private IPs
+    allowed_private_hosts: []    # base YAML only: optional exact hostnames, IPs, or CIDRs
 
 media:                           # online radio streaming via open audio channel (MP3 -> 16 kHz mono Opus/PCM)
   enabled: false
   max_minutes: 30
   stream_timeout: "10s"          # connect and preflight timeout
-  allow_private_streams: false   # keep false to block loopback/private/link-local targets (SSRF guard)
+  allow_private_streams: false   # keep false to block loopback/private/link-local targets (media streams only)
+  radio_browser_enabled: true    # fallback to RadioBrowser when no local station matches
+  stations: []                   # optional local MP3 catalog: [{id, name, url, aliases, enabled}]
+
+observability:                   # bounded diagnostic event journal & hourly UTC aggregates for /admin/
+  enabled: true
+  dir: "data/observability"
+  retention_days: 7              # drop segments older than N days
+  max_bytes: 104857600           # 100 MiB total cap (oldest segments pruned first)
+  flush_interval: "5s"           # aggregate flush interval to disk
+  queue_size: 2048               # non-blocking in-memory event queue capacity

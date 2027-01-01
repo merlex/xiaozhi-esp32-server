@@ -3,135 +3,54 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>xiaozhi-go admin</title>
-<style>
-  body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#0f1419;color:#e6e6e6}
-  header{padding:14px 20px;background:#161c24;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-  h1{font-size:18px;margin:0 12px 0 0}
-  input[type=password]{padding:6px 8px;border-radius:6px;border:1px solid #333;background:#0f1419;color:#e6e6e6;min-width:220px}
-  button{padding:6px 12px;border-radius:6px;border:1px solid #2f81f7;background:#1f6feb;color:#fff;cursor:pointer}
-  button.secondary{background:transparent;color:#9ecbff;border-color:#2f4f6f}
-  main{padding:18px 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
-  .card{background:#161c24;border:1px solid #222c38;border-radius:10px;padding:14px;overflow:auto}
-  .card h2{font-size:14px;margin:0 0 10px;color:#9ecbff;text-transform:uppercase;letter-spacing:.04em}
-  pre{font-size:12px;margin:0;white-space:pre-wrap;word-break:break-word}
-  .err{color:#ff7b72;font-size:13px;margin-left:10px}
-  .ok{color:#7ee787}
-</style>
+<title>xiaozhi-go — панель управления</title>
+<link rel="stylesheet" href="/admin/assets/styles.css">
 </head>
 <body>
-<header>
-  <h1>xiaozhi-go</h1>
-  <input id="token" type="password" placeholder="admin token" autocomplete="off">
-  <button id="connect">Подключить</button>
-  <button id="refresh" class="secondary">Обновить</button>
-  <button id="reload" class="secondary">Reload config</button>
-  <button id="test" class="secondary">Тест провайдеров</button>
-  <span id="msg" class="err"></span>
+<header class="topbar">
+  <div class="brand">
+    <h1>xiaozhi-go</h1>
+    <span id="conn-badge" class="badge badge-muted" data-i18n="app.badgeDisconnected">Не подключено</span>
+  </div>
+  <div class="topbar-actions">
+    <label class="sr-only" for="lang-select" data-i18n="app.language">Язык интерфейса</label>
+    <select id="lang-select" class="lang-select" data-i18n-aria="app.language" aria-label="Язык интерфейса"></select>
+    <form id="login-form" class="login-form" autocomplete="off">
+      <label class="sr-only" for="token-input" data-i18n="app.tokenPlaceholder">Токен администратора</label>
+      <input id="token-input" type="password" data-i18n-placeholder="app.tokenPlaceholder" placeholder="Токен администратора" autocomplete="off">
+      <button id="connect-btn" type="submit" class="btn btn-primary" data-i18n="app.login">Войти</button>
+      <button id="logout-btn" type="button" class="btn btn-secondary hidden" data-i18n="app.logout">Выйти</button>
+    </form>
+  </div>
 </header>
-<main>
-  <section class="card"><h2>Статус</h2><pre id="status">—</pre></section>
-  <section class="card"><h2>Сессии</h2><pre id="sessions">—</pre></section>
-  <section class="card"><h2>Устройства</h2><pre id="devices">—</pre></section>
-  <section class="card"><h2>Конфиг (секреты скрыты)</h2><pre id="config">—</pre></section>
-  <section class="card"><h2>Провайдеры</h2><pre id="providers">—</pre></section>
-  <section class="card">
-    <h2>MCP серверы</h2>
-    <table id="mcp-servers" style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th align="left">Имя</th><th align="left">Транспорт</th><th align="left">Статус</th><th align="right">Tools</th><th align="left">Ошибка</th></tr></thead><tbody></tbody></table>
-  </section>
-  <section class="card">
-    <h2>MCP инструменты</h2>
-    <table id="mcp-tools" style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th align="left">Имя</th><th align="left">Источник</th><th align="left">Confirm</th><th align="left">Session</th></tr></thead><tbody></tbody></table>
-    <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-      <input id="mcp-tool-name" type="text" placeholder="builtin__weather" style="padding:5px;border-radius:6px;border:1px solid #333;background:#0f1419;color:#e6e6e6">
-      <input id="mcp-tool-args" type="text" value="{}" style="padding:5px;border-radius:6px;border:1px solid #333;background:#0f1419;color:#e6e6e6;min-width:160px">
-      <label style="font-size:12px"><input id="mcp-tool-confirm" type="checkbox"> confirm</label>
-      <button id="mcp-tool-test" class="secondary">Тест</button>
-    </div>
-    <pre id="mcp-test-out" style="margin-top:8px">—</pre>
-  </section>
+
+<div id="global-notice" class="notice hidden" role="status" aria-live="polite"></div>
+
+<nav class="tabs" role="tablist" data-i18n-aria="app.navAria" aria-label="Разделы панели">
+  <button type="button" role="tab" class="tab-btn active" data-tab="overview" data-i18n="tabs.overview" aria-selected="true">Обзор</button>
+  <button type="button" role="tab" class="tab-btn" data-tab="config" data-i18n="tabs.config" aria-selected="false">Настройки сервера</button>
+  <button type="button" role="tab" class="tab-btn" data-tab="skills" data-i18n="tabs.skills" aria-selected="false">Навыки и расширения</button>
+  <button type="button" role="tab" class="tab-btn" data-tab="devices" data-i18n="tabs.devices" aria-selected="false">Устройства</button>
+  <button type="button" role="tab" class="tab-btn" data-tab="events" data-i18n="tabs.events" aria-selected="false">Журнал</button>
+  <button type="button" role="tab" class="tab-btn" data-tab="stats" data-i18n="tabs.stats" aria-selected="false">Статистика</button>
+</nav>
+
+<main id="app-main" class="main-container">
+  <div class="empty-state">
+    <p data-i18n-html="app.enterTokenPrompt">Введите токен администратора (<code>admin.token</code>), чтобы открыть панель управления.</p>
+  </div>
 </main>
-<script>
-const $ = id => document.getElementById(id);
-const KEY = 'xiaozhi_admin_token';
 
-function token(){ return sessionStorage.getItem(KEY) || ''; }
+<div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2 id="modal-title"></h2>
+      <button type="button" id="modal-close" class="btn-icon" data-i18n-aria="app.close" aria-label="Закрыть">&times;</button>
+    </div>
+    <div id="modal-body" class="modal-body"></div>
+  </div>
+</div>
 
-async function api(path, method='GET', body=null){
-  const opts = {
-    method,
-    headers: { 'Authorization': 'Bearer ' + token() }
-  };
-  if(body !== null){
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
-  }
-  const res = await fetch(path, opts);
-  if(!res.ok){
-    let text = '';
-    try { text = await res.text(); } catch(e){}
-    throw new Error(res.status + ' ' + text);
-  }
-  return res.json();
-}
-
-function esc(v){ return String(v ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
-
-async function load(){
-  if(!token()){ $('msg').textContent = 'Введите токен'; return; }
-  $('msg').textContent = '';
-  try{
-    const [s, se, d, c, ms, mt] = await Promise.all([
-      api('/admin/api/status'), api('/admin/api/sessions'),
-      api('/admin/api/devices'), api('/admin/api/config'),
-      api('/admin/api/mcp/servers'), api('/admin/api/mcp/tools')
-    ]);
-    $('status').textContent = JSON.stringify(s, null, 2);
-    $('sessions').textContent = JSON.stringify(se, null, 2);
-    $('devices').textContent = JSON.stringify(d, null, 2);
-    $('config').textContent = JSON.stringify(c, null, 2);
-    $('mcp-servers').querySelector('tbody').innerHTML = (ms || []).map(x =>
-      `<tr><td>${esc(x.name)}</td><td>${esc(x.transport)}</td><td>${esc(x.status)}</td><td align="right">${esc(x.tool_count)}</td><td>${esc(x.error)}</td></tr>`
-    ).join('');
-    $('mcp-tools').querySelector('tbody').innerHTML = (mt || []).map(x =>
-      `<tr><td>${esc(x.name)}</td><td>${esc(x.provider)}</td><td>${x.confirm ? 'yes' : 'no'}</td><td>${x.session_only ? 'yes' : 'no'}</td></tr>`
-    ).join('');
-  }catch(e){ $('msg').textContent = String(e); }
-}
-
-$('connect').onclick = () => {
-  sessionStorage.setItem(KEY, $('token').value.trim());
-  load();
-};
-$('refresh').onclick = load;
-$('reload').onclick = async () => {
-  try{
-    const r = await api('/admin/api/reload', 'POST');
-    $('msg').textContent = r.ok ? 'Конфиг перечитан' : 'Ошибка reload';
-    $('msg').className = r.ok ? 'ok' : 'err';
-    load();
-  }catch(e){ $('msg').className='err'; $('msg').textContent = String(e); }
-};
-$('test').onclick = async () => {
-  $('providers').textContent = 'Проверяю...';
-  try{
-    const r = await api('/admin/api/providers/test', 'POST');
-    $('providers').textContent = JSON.stringify(r, null, 2);
-  }catch(e){ $('providers').textContent = String(e); }
-};
-$('mcp-tool-test').onclick = async () => {
-  $('mcp-test-out').textContent = 'Выполняю...';
-  try{
-    const args = JSON.parse($('mcp-tool-args').value || '{}');
-    const r = await api('/admin/api/mcp/test', 'POST', {
-      name: $('mcp-tool-name').value.trim(),
-      arguments: args,
-      confirm: $('mcp-tool-confirm').checked
-    });
-    $('mcp-test-out').textContent = JSON.stringify(r, null, 2);
-  }catch(e){ $('mcp-test-out').textContent = String(e); }
-};
-load();
-</script>
+<script type="module" src="/admin/assets/app.js"></script>
 </body>
 </html>

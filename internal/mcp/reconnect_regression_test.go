@@ -91,6 +91,7 @@ func TestManagerRepeatedDisconnectDuringReconnect(t *testing.T) {
 
 			gate := &reconnectLogGate{entered: make(chan struct{}), release: make(chan struct{})}
 			cfg := config.Default().MCP
+			cfg.AllowPrivateEndpoints = true
 			cfg.ToolTimeout = config.Duration(2 * time.Second)
 			cfg.Servers = []config.MCPServerConfig{sc}
 			mgr := NewManager(cfg, slog.New(gate))

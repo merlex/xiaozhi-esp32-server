@@ -361,4 +361,52 @@ func TestExampleConfigLoads(t *testing.T) {
 	if cfg.MCP.Enabled || cfg.Media.Enabled {
 		t.Fatalf("example config must keep mcp/media disabled by default")
 	}
+	if !cfg.Media.RadioBrowserEnabled {
+		t.Fatalf("radio_browser_enabled must default to true for backward compatibility")
+	}
+}
+
+func TestDurationMarshalAndNewValidationRules(t *testing.T) {
+	d := Duration(15 * time.Second)
+	y, err := d.MarshalYAML()
+	if err != nil || y != "15s" {
+		t.Fatalf("MarshalYAML = %v, %v", y, err)
+	}
+	jb, err := d.MarshalJSON()
+	if err != nil || string(jb) != `"15s"` {
+		t.Fatalf("MarshalJSON = %s, %v", jb, err)
+	}
+	var d2 Duration
+	if err := d2.UnmarshalJSON([]byte(`"2m30s"`)); err != nil || d2.D() != 150*time.Second {
+		t.Fatalf("UnmarshalJSON string = %v, %v", d2, err)
+	}
+	if err := d2.UnmarshalJSON([]byte(`5`)); err != nil || d2.D() != 5*time.Second {
+		t.Fatalf("UnmarshalJSON int = %v, %v", d2, err)
+	}
+
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"dup_feed", "tools:\n  news:\n    feeds: [\"https://a.example/rss\", \"https://a.example/rss\"]\n", "duplicate news feed"},
+		{"bad_feed_scheme", "tools:\n  news:\n    feeds: [\"ftp://a.example/rss\"]\n", "http or https"},
+		{"bad_station_id", "media:\n  stations:\n    - {id: \"bad id!\", name: Jazz, url: \"https://a.example/s.mp3\"}\n", "media.stations[0].id"},
+		{"dup_station_id", "media:\n  stations:\n    - {id: jazz, name: Jazz, url: \"https://a.example/1.mp3\"}\n    - {id: jazz, name: Rock, url: \"https://a.example/2.mp3\"}\n", "duplicate media station id"},
+		{"station_no_name", "media:\n  stations:\n    - {id: jazz, url: \"https://a.example/1.mp3\"}\n", "name is required"},
+		{"station_bad_url", "media:\n  stations:\n    - {id: jazz, name: Jazz, url: \"file:///tmp/a.mp3\"}\n", "http or https"},
+		{"obs_bad_retention", "observability:\n  enabled: true\n  retention_days: 0\n", "retention_days"},
+		{"obs_bad_max_bytes", "observability:\n  enabled: true\n  max_bytes: 100\n", "max_bytes"},
+		{"obs_bad_flush", "observability:\n  enabled: true\n  flush_interval: \"10ms\"\n", "flush_interval"},
+		{"obs_bad_queue", "observability:\n  enabled: true\n  queue_size: 4\n", "queue_size"},
+		{"bad_search_base_url", "tools:\n  search:\n    base_url: \"not-a-url\"\n", "tools.search.base_url"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadBase(writeTemp(t, tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
 }

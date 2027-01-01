@@ -113,7 +113,9 @@ func ParseHello(data []byte) (*Hello, error) {
 type Features struct {
 	HasUDPProbe bool
 	UDPProbe    bool
+	HasAEC      bool
 	AEC         bool
+	HasMCP      bool
 	MCP         bool
 }
 
@@ -140,10 +142,18 @@ func ParseMQTTFeatures(raw json.RawMessage) (Features, error) {
 		f.UDPProbe = b
 	}
 	if v, ok := obj["aec"]; ok {
-		_ = json.Unmarshal(v, &f.AEC)
+		var b bool
+		if err := json.Unmarshal(v, &b); err == nil {
+			f.HasAEC = true
+			f.AEC = b
+		}
 	}
 	if v, ok := obj["mcp"]; ok {
-		_ = json.Unmarshal(v, &f.MCP)
+		var b bool
+		if err := json.Unmarshal(v, &b); err == nil {
+			f.HasMCP = true
+			f.MCP = b
+		}
 	}
 	return f, nil
 }
@@ -159,10 +169,18 @@ func ParseWSFeatures(raw json.RawMessage) Features {
 		return f
 	}
 	if v, ok := obj["aec"]; ok {
-		_ = json.Unmarshal(v, &f.AEC)
+		var b bool
+		if err := json.Unmarshal(v, &b); err == nil {
+			f.HasAEC = true
+			f.AEC = b
+		}
 	}
 	if v, ok := obj["mcp"]; ok {
-		_ = json.Unmarshal(v, &f.MCP)
+		var b bool
+		if err := json.Unmarshal(v, &b); err == nil {
+			f.HasMCP = true
+			f.MCP = b
+		}
 	}
 	return f
 }

@@ -12,7 +12,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/merlex/xiaozhi-esp32-server/internal/netguard"
 )
+
+// ProbeResult is a safe structured result returned by ProbeHTTP.
+type ProbeResult struct {
+	OK          bool     `json:"ok"`
+	LatencyMS   float64  `json:"latency_ms"`
+	ToolCount   int      `json:"tool_count"`
+	SampleTools []string `json:"sample_tools,omitempty"`
+	Error       string   `json:"error,omitempty"`
+}
 
 // HTTPClient implements MCP Streamable HTTP (JSON and SSE responses) with optional Mcp-Session-Id.
 type HTTPClient struct {
@@ -24,11 +35,27 @@ type HTTPClient struct {
 	nextID    atomic.Int64
 }
 
-// NewHTTPClient creates an HTTP MCP client.
+// NewHTTPClient creates an HTTP MCP client using the default public-only network policy.
 func NewHTTPClient(url string, headers map[string]string, timeout time.Duration) *HTTPClient {
+	return NewHTTPClientWithPolicy(url, headers, timeout, netguard.Policy{
+		DialTimeout:   timeout,
+		ClientTimeout: timeout,
+		MaxRedirects:  3,
+	})
+}
+
+// NewHTTPClientWithPolicy creates an HTTP MCP client enforcing the given netguard policy.
+func NewHTTPClientWithPolicy(url string, headers map[string]string, timeout time.Duration, policy netguard.Policy) *HTTPClient {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
+	if policy.DialTimeout <= 0 {
+		policy.DialTimeout = timeout
+	}
+	if policy.ClientTimeout <= 0 {
+		policy.ClientTimeout = timeout
+	}
+	policy.DisallowCrossOriginRedirects = true
 	hdrs := make(map[string]string, len(headers))
 	for k, v := range headers {
 		hdrs[k] = v
@@ -36,8 +63,61 @@ func NewHTTPClient(url string, headers map[string]string, timeout time.Duration)
 	return &HTTPClient{
 		url:     strings.TrimSpace(url),
 		headers: hdrs,
-		client:  &http.Client{Timeout: timeout},
+		client:  netguard.NewClient(policy),
 	}
+}
+
+// ProbeHTTP runs Initialize + ListTools against a candidate HTTP MCP endpoint using policy,
+// never persisting settings or leaking header values in the returned result.
+func ProbeHTTP(ctx context.Context, rawURL string, headers map[string]string, policy netguard.Policy, timeout time.Duration) ProbeResult {
+	start := time.Now()
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return ProbeResult{OK: false, Error: "url is required"}
+	}
+	if _, err := netguard.ParseURL(u); err != nil {
+		return ProbeResult{OK: false, Error: err.Error()}
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cli := NewHTTPClientWithPolicy(u, headers, timeout, policy)
+	defer cli.Close()
+	if err := cli.Initialize(pctx); err != nil {
+		return ProbeResult{OK: false, LatencyMS: float64(time.Since(start).Microseconds()) / 1000, Error: sanitizeProbeErr(err, headers)}
+	}
+	list, err := cli.ListTools(pctx)
+	if err != nil {
+		return ProbeResult{OK: false, LatencyMS: float64(time.Since(start).Microseconds()) / 1000, Error: sanitizeProbeErr(err, headers)}
+	}
+	samples := make([]string, 0, min(len(list), 5))
+	for i := 0; i < len(list) && i < 5; i++ {
+		samples = append(samples, list[i].Name)
+	}
+	return ProbeResult{
+		OK:          true,
+		LatencyMS:   float64(time.Since(start).Microseconds()) / 1000,
+		ToolCount:   len(list),
+		SampleTools: samples,
+	}
+}
+
+func sanitizeProbeErr(err error, headers map[string]string) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	for _, v := range headers {
+		if len(v) >= 4 {
+			msg = strings.ReplaceAll(msg, v, "***")
+		}
+	}
+	if len(msg) > 256 {
+		msg = msg[:256]
+	}
+	return msg
 }
 
 func (c *HTTPClient) post(ctx context.Context, msg RPCRequest) (*RPCResponse, error) {

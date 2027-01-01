@@ -98,6 +98,10 @@ chat:
 admin:
   enabled: true
   token: "admintoken"
+  settings_file: %q
+observability:
+  enabled: true
+  dir: %q
 asr:
   provider: openai_http
   openai_http:
@@ -121,7 +125,7 @@ tts:
 log:
   level: "error"
   format: "text"
-`, httpPort, wsPort, wsPort, prompt, filepath.Join(dir, "devices"), filepath.Join(dir, "devices", "registry.json"), mockURL, mockURL, mockURL)
+`, httpPort, wsPort, wsPort, prompt, filepath.Join(dir, "devices"), filepath.Join(dir, "devices", "registry.json"), filepath.Join(dir, "admin", "settings.yaml"), filepath.Join(dir, "observability"), mockURL, mockURL, mockURL)
 	path := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(path, []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)

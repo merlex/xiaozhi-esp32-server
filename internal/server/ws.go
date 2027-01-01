@@ -143,11 +143,12 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 	out := &wsOutput{conn: conn}
 	sid := randomID()
 	opts := session.Options{
-		SessionID:  sid,
-		DeviceID:   deviceID,
-		ClientAddr: r.RemoteAddr,
-		Cfg:        cfg,
-		Output:     out,
+		SessionID:      sid,
+		DeviceID:       deviceID,
+		ClientAddr:     r.RemoteAddr,
+		ConfigRevision: deps.Revision,
+		Cfg:            cfg,
+		Output:         out,
 		Hello: session.TransportHello{
 			Transport:      "websocket",
 			AllowedFormats: []string{"opus", "pcm"},
@@ -157,15 +158,17 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 		TTS:      deps.TTS,
 		Tools:    deps.Tools,
 		History:  deps.History,
+		Devices:  deps.Devices,
 		Registry: deps.Sessions,
 		Metrics:  deps.Metrics,
+		Obs:      deps.Obs,
 		Logger:   w.logger,
 		OnClose:  func(string) { releaseDeps() },
 	}
 	sess := session.New(opts)
 	released = true
-	deps.Sessions.Add(sid, deviceID, "websocket")
-	deps.Devices.Touch(deviceID, r.RemoteAddr)
+	deps.Sessions.AddWithRevision(sid, deviceID, "websocket", deps.Revision)
+	deps.Devices.TouchSession(deviceID, r.RemoteAddr, "websocket", deps.Revision)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

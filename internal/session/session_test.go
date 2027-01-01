@@ -18,8 +18,10 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/asr"
 	"github.com/merlex/xiaozhi-esp32-server/internal/audio"
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/device"
 	"github.com/merlex/xiaozhi-esp32-server/internal/llm"
 	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
+	"github.com/merlex/xiaozhi-esp32-server/internal/observability"
 	"github.com/merlex/xiaozhi-esp32-server/internal/protocol"
 	"github.com/merlex/xiaozhi-esp32-server/internal/sessionreg"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tts"
@@ -284,9 +286,20 @@ type testEnv struct {
 	tts    *fakeTTS
 	reg    *sessionreg.Registry
 	met    *metrics.Metrics
+	obs    *observability.Collector
 }
 
 func newTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
+	t.Helper()
+	return newTestEnvInternal(t, mutate, false)
+}
+
+func newObservedTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
+	t.Helper()
+	return newTestEnvInternal(t, mutate, true)
+}
+
+func newTestEnvInternal(t *testing.T, mutate func(*config.Config), withObs bool) *testEnv {
 	t.Helper()
 	cfg := config.Default()
 	cfg.Chat.SystemPrompt = "sys prompt"
@@ -302,6 +315,17 @@ func newTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
 	ft := &fakeTTS{}
 	reg := sessionreg.New()
 	met := metrics.New()
+	var obs *observability.Collector
+	if withObs {
+		obs = observability.New(config.ObservabilityConfig{
+			Enabled:       true,
+			Dir:           t.TempDir(),
+			RetentionDays: 7,
+			MaxBytes:      10 * 1024 * 1024,
+			FlushInterval: config.Duration(100 * time.Millisecond),
+			QueueSize:     128,
+		})
+	}
 	sess := New(Options{
 		SessionID: "sess1",
 		DeviceID:  "dev1",
@@ -313,6 +337,7 @@ func newTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
 		TTS:       ft,
 		Registry:  reg,
 		Metrics:   met,
+		Obs:       obs,
 		Logger:    logger,
 	})
 	reg.Add("sess1", "dev1", "websocket")
@@ -322,13 +347,17 @@ func newTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
 		sess.Run(ctx)
 		close(done)
 	}()
-	env := &testEnv{sess: sess, out: out, cancel: cancel, done: done, asr: fa, llm: fl, tts: ft, reg: reg, met: met}
+	env := &testEnv{sess: sess, out: out, cancel: cancel, done: done, asr: fa, llm: fl, tts: ft, reg: reg, met: met, obs: obs}
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case <-done:
 		case <-time.After(3 * time.Second):
 			t.Error("session Run did not exit")
+		}
+		if obs != nil {
+			obs.FlushNow()
+			obs.Close(context.Background())
 		}
 	})
 	return env
@@ -963,6 +992,34 @@ func TestOversizedOpusFrameDropped(t *testing.T) {
 	env.sendSpeechUtterance(t)
 	waitFor(t, env.out.jsonCh, "stt", func(m map[string]any) bool { return m["type"] == "stt" })
 	env.waitTurnIdle(t)
+}
+
+func TestHelloStoresNegotiatedAudioParams(t *testing.T) {
+	env := newTestEnv(t, nil)
+	reg := device.NewRegistry("")
+	env.sess.opts.Devices = reg
+	env.sendJSON(map[string]any{
+		"type":      "hello",
+		"version":   1,
+		"transport": "websocket",
+		"audio_params": map[string]any{
+			"format":         "opus",
+			"sample_rate":    48000,
+			"channels":       2,
+			"frame_duration": 20,
+		},
+	})
+	waitFor(t, env.out.jsonCh, "hello reply", func(m map[string]any) bool { return m["type"] == "hello" })
+	waitUntil(t, "device audio params stored", func() bool {
+		info, ok := reg.Get(env.sess.opts.DeviceID)
+		return ok && info.AudioParams != nil
+	})
+	info, _ := reg.Get(env.sess.opts.DeviceID)
+	if info.AudioParams.Format != "opus" || info.AudioParams.SampleRate != protocol.SampleRate ||
+		info.AudioParams.Channels != protocol.Channels || info.AudioParams.FrameDuration != protocol.FrameDurationMS {
+		t.Fatalf("device audio params = %+v, want negotiated %s/%dHz/%dch/%dms",
+			info.AudioParams, "opus", protocol.SampleRate, protocol.Channels, protocol.FrameDurationMS)
+	}
 }
 
 // Ensure interfaces are satisfied at compile time.

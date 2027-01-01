@@ -5,23 +5,57 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
-// Info describes a known device.
-type Info struct {
-	DeviceID string `json:"device_id"`
-	LastSeen int64  `json:"last_seen"`
-	Sessions int    `json:"sessions"`
-	LastAddr string `json:"last_addr,omitempty"`
+// AudioMeta stores negotiated audio parameters (never raw hello payloads).
+type AudioMeta struct {
+	Format        string `json:"format,omitempty"`
+	SampleRate    int    `json:"sample_rate,omitempty"`
+	Channels      int    `json:"channels,omitempty"`
+	FrameDuration int    `json:"frame_duration,omitempty"`
 }
 
-// Registry is a small JSON-backed device registry.
+// CapabilitiesMeta stores observed device feature flags.
+type CapabilitiesMeta struct {
+	AEC      bool `json:"aec"`
+	MCP      bool `json:"mcp"`
+	UDPProbe bool `json:"udp_probe"`
+}
+
+// Info describes a known device.
+type Info struct {
+	DeviceID        string            `json:"device_id"`
+	LastSeen        int64             `json:"last_seen"`
+	Sessions        int               `json:"sessions"`
+	LastAddr        string            `json:"last_addr,omitempty"`
+	BoardModel      string            `json:"board_model,omitempty"`
+	FirmwareVersion string            `json:"firmware_version,omitempty"`
+	OTAUpdatedAt    int64             `json:"ota_updated_at,omitempty"`
+	OTASource       string            `json:"ota_source,omitempty"`
+	LastTransport   string            `json:"last_transport,omitempty"`
+	LastSessionAt   int64             `json:"last_session_at,omitempty"`
+	LastRevision    string            `json:"last_revision,omitempty"`
+	AudioParams     *AudioMeta        `json:"audio_params,omitempty"`
+	Capabilities    *CapabilitiesMeta `json:"capabilities,omitempty"`
+	HelloUpdatedAt  int64             `json:"hello_updated_at,omitempty"`
+}
+
+const activityFlushInterval = 10 * time.Second
+
+// Registry is a small JSON-backed device registry with non-blocking async persistence.
 type Registry struct {
-	path string
-	mu   sync.Mutex
-	data map[string]*Info
+	path        string
+	mu          sync.Mutex
+	data        map[string]*Info
+	dirty       bool
+	urgent      bool
+	flushing    bool
+	flushDone   chan struct{} // closed strictly after flushAsync finishes and releases writeMu
+	lastAttempt time.Time
+	writeMu     sync.Mutex
 }
 
 func NewRegistry(path string) *Registry {
@@ -40,43 +74,355 @@ func (r *Registry) load() {
 	}
 	var m map[string]*Info
 	if err := json.Unmarshal(raw, &m); err == nil && m != nil {
+		for k, v := range m {
+			if v == nil {
+				delete(m, k)
+				continue
+			}
+			if v.DeviceID == "" {
+				v.DeviceID = k
+			}
+		}
 		r.data = m
 	}
 }
 
-func (r *Registry) saveLocked() {
+func writeRegistryFile(path string, b []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".registry-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (r *Registry) scheduleFlushLocked(urgent bool) {
 	if r.path == "" {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(r.path), 0o755)
-	b, err := json.MarshalIndent(r.data, "", "  ")
-	if err != nil {
+	if urgent {
+		r.urgent = true
+	}
+	if r.flushing {
 		return
 	}
-	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err == nil {
-		_ = os.Rename(tmp, r.path)
+	done := make(chan struct{})
+	r.flushing = true
+	r.flushDone = done
+	r.lastAttempt = time.Now()
+	go r.flushAsync(done)
+}
+
+func (r *Registry) waitAsyncFlush() {
+	r.mu.Lock()
+	done := r.flushDone
+	r.mu.Unlock()
+	if done != nil {
+		<-done
 	}
 }
 
-// Touch records a device connection.
-func (r *Registry) Touch(deviceID, addr string) {
-	if deviceID == "" {
-		return
+func (r *Registry) flushAsync(done chan struct{}) {
+	// Register close(done) before locking writeMu so deferred calls execute as:
+	// writeMu.Unlock() -> close(done).
+	defer close(done)
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+
+	for {
+		r.mu.Lock()
+		if !r.dirty || r.path == "" {
+			r.dirty = false
+			r.urgent = false
+			r.flushing = false
+			r.flushDone = nil
+			r.mu.Unlock()
+			return
+		}
+		path := r.path
+		b, err := json.MarshalIndent(r.data, "", "  ")
+		if err != nil {
+			r.flushing = false
+			r.flushDone = nil
+			r.lastAttempt = time.Now()
+			r.mu.Unlock()
+			return
+		}
+		r.dirty = false
+		r.urgent = false
+		r.lastAttempt = time.Now()
+		r.mu.Unlock()
+
+		if err := writeRegistryFile(path, b); err != nil {
+			r.mu.Lock()
+			r.dirty = true
+			r.urgent = false
+			r.lastAttempt = time.Now()
+			r.flushing = false
+			r.flushDone = nil
+			r.mu.Unlock()
+			return
+		}
+
+		r.mu.Lock()
+		if !r.dirty || !r.urgent {
+			r.flushing = false
+			r.flushDone = nil
+			r.mu.Unlock()
+			return
+		}
+		r.mu.Unlock()
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+}
+
+func (r *Registry) ensureLocked(deviceID string) *Info {
 	info, ok := r.data[deviceID]
 	if !ok {
 		info = &Info{DeviceID: deviceID}
 		r.data[deviceID] = info
 	}
-	info.LastSeen = time.Now().UnixMilli()
-	info.Sessions++
-	if addr != "" {
-		info.LastAddr = addr
+	return info
+}
+
+// ObserveOTA records metadata actually supplied in an OTA request without
+// incrementing the session counter or overwriting existing values with blanks.
+func (r *Registry) ObserveOTA(deviceID, addr, model, version string) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return
 	}
-	r.saveLocked()
+	now := time.Now().UnixMilli()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info := r.ensureLocked(deviceID)
+	info.LastSeen = now
+	if a := strings.TrimSpace(addr); a != "" {
+		info.LastAddr = a
+	}
+	if m := strings.TrimSpace(model); m != "" {
+		info.BoardModel = m
+	}
+	if v := strings.TrimSpace(version); v != "" {
+		info.FirmwareVersion = v
+	}
+	info.OTAUpdatedAt = now
+	info.OTASource = "ota"
+	r.dirty = true
+	r.scheduleFlushLocked(true)
+}
+
+// Touch records a device session connection (backward-compatible wrapper).
+func (r *Registry) Touch(deviceID, addr string) {
+	r.TouchSession(deviceID, addr, "", "")
+}
+
+// TouchSession records a new device session connection, incrementing Sessions.
+func (r *Registry) TouchSession(deviceID, addr, transport, revision string) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return
+	}
+	now := time.Now().UnixMilli()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info := r.ensureLocked(deviceID)
+	info.LastSeen = now
+	info.LastSessionAt = now
+	info.Sessions++
+	if a := strings.TrimSpace(addr); a != "" {
+		info.LastAddr = a
+	}
+	if t := strings.TrimSpace(transport); t != "" {
+		info.LastTransport = t
+	}
+	if rev := strings.TrimSpace(revision); rev != "" {
+		info.LastRevision = rev
+	}
+	r.dirty = true
+	r.scheduleFlushLocked(true)
+}
+
+// HelloPatch carries only the metadata fields actually present in a hello handshake.
+// Omitted (nil/zero) fields never overwrite previously known device characteristics.
+type HelloPatch struct {
+	Transport string
+	Audio     *AudioMeta
+	AEC       *bool
+	MCP       *bool
+	UDPProbe  *bool
+}
+
+// ObserveHello records normalized audio params and capability flags from a hello handshake.
+func (r *Registry) ObserveHello(deviceID, transport string, audio *AudioMeta, caps CapabilitiesMeta) {
+	aec, mcp, probe := caps.AEC, caps.MCP, caps.UDPProbe
+	r.ObserveHelloPatch(deviceID, HelloPatch{
+		Transport: transport,
+		Audio:     audio,
+		AEC:       &aec,
+		MCP:       &mcp,
+		UDPProbe:  &probe,
+	})
+}
+
+// ObserveHelloPatch merges only explicitly supplied hello metadata into the device record.
+func (r *Registry) ObserveHelloPatch(deviceID string, patch HelloPatch) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return
+	}
+	now := time.Now().UnixMilli()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info := r.ensureLocked(deviceID)
+	info.LastSeen = now
+	if t := strings.TrimSpace(patch.Transport); t != "" {
+		info.LastTransport = t
+	}
+	updatedMeta := false
+	if patch.Audio != nil {
+		if info.AudioParams == nil {
+			info.AudioParams = &AudioMeta{}
+		}
+		if f := strings.TrimSpace(patch.Audio.Format); f != "" {
+			info.AudioParams.Format = f
+			updatedMeta = true
+		}
+		if patch.Audio.SampleRate > 0 {
+			info.AudioParams.SampleRate = patch.Audio.SampleRate
+			updatedMeta = true
+		}
+		if patch.Audio.Channels > 0 {
+			info.AudioParams.Channels = patch.Audio.Channels
+			updatedMeta = true
+		}
+		if patch.Audio.FrameDuration > 0 {
+			info.AudioParams.FrameDuration = patch.Audio.FrameDuration
+			updatedMeta = true
+		}
+	}
+	if patch.AEC != nil || patch.MCP != nil || patch.UDPProbe != nil {
+		if info.Capabilities == nil {
+			info.Capabilities = &CapabilitiesMeta{}
+		}
+		if patch.AEC != nil {
+			info.Capabilities.AEC = *patch.AEC
+			updatedMeta = true
+		}
+		if patch.MCP != nil {
+			info.Capabilities.MCP = *patch.MCP
+			updatedMeta = true
+		}
+		if patch.UDPProbe != nil {
+			info.Capabilities.UDPProbe = *patch.UDPProbe
+			updatedMeta = true
+		}
+	}
+	if updatedMeta {
+		info.HelloUpdatedAt = now
+	}
+	r.dirty = true
+	r.scheduleFlushLocked(true)
+}
+
+// UpdateActivity updates LastSeen in memory and schedules a throttled async disk flush.
+func (r *Registry) UpdateActivity(deviceID string) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return
+	}
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info, ok := r.data[deviceID]
+	if !ok {
+		return
+	}
+	info.LastSeen = now.UnixMilli()
+	r.dirty = true
+	if r.path != "" && !r.flushing && (r.lastAttempt.IsZero() || now.Sub(r.lastAttempt) >= activityFlushInterval) {
+		r.scheduleFlushLocked(false)
+	}
+}
+
+// Flush waits for any in-flight async flush and synchronously persists pending updates to disk.
+func (r *Registry) Flush() {
+	r.waitAsyncFlush()
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+
+	r.mu.Lock()
+	if !r.dirty || r.path == "" {
+		r.mu.Unlock()
+		return
+	}
+	path := r.path
+	b, err := json.MarshalIndent(r.data, "", "  ")
+	if err != nil {
+		r.mu.Unlock()
+		return
+	}
+	r.dirty = false
+	r.urgent = false
+	r.lastAttempt = time.Now()
+	r.mu.Unlock()
+
+	if err := writeRegistryFile(path, b); err != nil {
+		r.mu.Lock()
+		r.dirty = true
+		r.lastAttempt = time.Now()
+		r.mu.Unlock()
+	}
+}
+
+func cloneInfo(v *Info) Info {
+	cp := *v
+	if v.AudioParams != nil {
+		a := *v.AudioParams
+		cp.AudioParams = &a
+	}
+	if v.Capabilities != nil {
+		c := *v.Capabilities
+		cp.Capabilities = &c
+	}
+	return cp
+}
+
+// Get returns a copy of the device info for deviceID.
+func (r *Registry) Get(deviceID string) (Info, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	v, ok := r.data[deviceID]
+	if !ok || v == nil {
+		return Info{}, false
+	}
+	return cloneInfo(v), true
 }
 
 // List returns known devices sorted by last seen (newest first).
@@ -85,7 +431,10 @@ func (r *Registry) List() []Info {
 	defer r.mu.Unlock()
 	out := make([]Info, 0, len(r.data))
 	for _, v := range r.data {
-		out = append(out, *v)
+		if v == nil {
+			continue
+		}
+		out = append(out, cloneInfo(v))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].LastSeen > out[j].LastSeen })
 	return out

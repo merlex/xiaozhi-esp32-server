@@ -15,11 +15,13 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/asr"
 	"github.com/merlex/xiaozhi-esp32-server/internal/audio"
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/device"
 	"github.com/merlex/xiaozhi-esp32-server/internal/dialog"
 	"github.com/merlex/xiaozhi-esp32-server/internal/llm"
 	"github.com/merlex/xiaozhi-esp32-server/internal/mcp"
 	"github.com/merlex/xiaozhi-esp32-server/internal/media"
 	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
+	"github.com/merlex/xiaozhi-esp32-server/internal/observability"
 	"github.com/merlex/xiaozhi-esp32-server/internal/protocol"
 	"github.com/merlex/xiaozhi-esp32-server/internal/sessionreg"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
@@ -45,23 +47,26 @@ type TransportHello struct {
 
 // Options configures a Session.
 type Options struct {
-	SessionID     string
-	DeviceID      string
-	ClientAddr    string
-	Cfg           *config.Config
-	Output        Output
-	Hello         TransportHello
-	ASR           asr.Recognizer
-	LLM           llm.Chatter
-	TTS           tts.Synthesizer
-	Tools         *tools.Registry
-	Media         *media.Controller
-	MediaStreamFn func(ctx context.Context, req media.PlaybackRequest, onFrame func([]int16) bool) error
-	History       *dialog.Store
-	Registry      *sessionreg.Registry
-	Metrics       *metrics.Metrics
-	Logger        *slog.Logger
-	OnClose       func(sessionID string)
+	SessionID      string
+	DeviceID       string
+	ClientAddr     string
+	ConfigRevision string
+	Cfg            *config.Config
+	Output         Output
+	Hello          TransportHello
+	ASR            asr.Recognizer
+	LLM            llm.Chatter
+	TTS            tts.Synthesizer
+	Tools          *tools.Registry
+	Media          *media.Controller
+	MediaStreamFn  func(ctx context.Context, req media.PlaybackRequest, onFrame func([]int16) bool) error
+	History        *dialog.Store
+	Devices        *device.Registry
+	Registry       *sessionreg.Registry
+	Metrics        *metrics.Metrics
+	Obs            *observability.Collector
+	Logger         *slog.Logger
+	OnClose        func(sessionID string)
 }
 
 type eventKind int
@@ -79,16 +84,18 @@ const (
 )
 
 type event struct {
-	kind        eventKind
-	data        []byte
-	turnID      uint64
-	mediaToken  media.TurnToken
-	text        string
-	reason      string
-	skipHistory bool
-	pending     *pendingConfirm
-	epoch       uint64
-	err         error
+	kind         eventKind
+	data         []byte
+	turnID       uint64
+	mediaToken   media.TurnToken
+	text         string
+	reason       string
+	skipHistory  bool
+	pending      *pendingConfirm
+	epoch        uint64
+	err          error
+	llmFailed    bool
+	ttsErrorCode string
 }
 
 type turnPhase int
@@ -158,6 +165,11 @@ type Session struct {
 	history           []dialog.Message
 	lastActivity      time.Time
 	closing           bool
+	turnStart         time.Time
+	turnLogicalID     uint64
+	turnFirstAudio    bool
+	turnReported      bool
+	disconnectReason  string
 
 	wg sync.WaitGroup
 }
@@ -232,6 +244,10 @@ func (s *Session) EnqueueAudio(data []byte) {
 // Run executes the event loop until the connection closes or ctx is cancelled.
 func (s *Session) Run(ctx context.Context) {
 	s.connCtx, s.connCancel = context.WithCancel(ctx)
+	s.disconnectReason = "closed"
+	if s.opts.Obs != nil {
+		s.opts.Obs.RecordSession(s.opts.DeviceID, s.opts.SessionID, s.opts.Hello.Transport, "session_connect", "")
+	}
 	defer s.cleanup()
 
 	s.wg.Add(1)
@@ -252,11 +268,14 @@ func (s *Session) Run(ctx context.Context) {
 				return
 			}
 			if s.currentTurnID.Load() == 0 && s.confirmPending != nil && !s.confirmPending.deadline.IsZero() && time.Now().After(s.confirmPending.deadline) {
-				s.logger.Info("confirm pending expired", "session_id", s.opts.SessionID, "tool", s.confirmPending.toolName)
+				p := s.confirmPending
+				s.logger.Info("confirm pending expired", "session_id", s.opts.SessionID, "tool", p.toolName)
 				s.confirmPending = nil
+				s.recordPendingOutcome(p, "timeout", "confirm_timeout")
 			}
 			if idle := s.cfg.Chat.IdleTimeout.D(); idle > 0 && s.currentTurnID.Load() == 0 && time.Since(s.lastActivity) > idle {
 				s.logger.Info("session idle timeout", "session_id", s.opts.SessionID, "device_id", s.opts.DeviceID)
+				s.disconnectReason = "idle_timeout"
 				return
 			}
 		case ev := <-s.events:
@@ -276,6 +295,7 @@ func (s *Session) cleanup() {
 		s.turnCancel()
 		s.turnCancel = nil
 	}
+	pending := s.confirmPending
 	s.confirmPending = nil
 	if s.deviceMCP != nil {
 		s.deviceMCP.Close()
@@ -312,6 +332,22 @@ drained:
 	if s.opts.Metrics != nil {
 		s.opts.Metrics.ActiveSessions.Add(-1)
 	}
+	if s.opts.Obs != nil {
+		if cur := s.currentTurnID.Load(); cur != 0 {
+			id := s.turnLogicalID
+			if id == 0 {
+				id = cur
+			}
+			s.recordOutcomeOnce(id, s.turnStart, "aborted", "disconnect")
+		} else if pending != nil {
+			s.recordPendingOutcome(pending, "aborted", "disconnect")
+		}
+		reason := s.disconnectReason
+		if reason == "" {
+			reason = "closed"
+		}
+		s.opts.Obs.RecordSession(s.opts.DeviceID, s.opts.SessionID, s.opts.Hello.Transport, "session_disconnect", reason)
+	}
 	if s.opts.OnClose != nil {
 		s.opts.OnClose(s.opts.SessionID)
 	}
@@ -321,6 +357,9 @@ func (s *Session) touch() {
 	s.lastActivity = time.Now()
 	if s.opts.Registry != nil {
 		s.opts.Registry.Update(s.opts.SessionID, func(i *sessionreg.Info) { i.LastActivity = time.Now() })
+	}
+	if s.opts.Devices != nil {
+		s.opts.Devices.UpdateActivity(s.opts.DeviceID)
 	}
 }
 
@@ -359,7 +398,7 @@ func (s *Session) handleEvent(ev event) {
 	case evTurnAbort:
 		s.handleTurnAbort(ev)
 	case evTurnFinished:
-		s.handleTurnFinished(ev.turnID, ev.mediaToken, ev.text, ev.skipHistory)
+		s.handleTurnFinished(ev.turnID, ev.mediaToken, ev.text, ev.skipHistory, ev.llmFailed, ev.ttsErrorCode)
 	case evASRResult:
 		s.handleASRResult(ev)
 	}
@@ -397,6 +436,7 @@ func (s *Session) handleJSON(data []byte) {
 	case "ping":
 		_ = s.sendJSON(protocol.PongMessage{Type: "pong", Timestamp: time.Now().Format("2006-01-02 15:04:05")})
 	case "goodbye":
+		s.disconnectReason = "goodbye"
 		s.closing = true
 	case "mcp":
 		if s.deviceMCP != nil {
@@ -473,6 +513,32 @@ func (s *Session) handleHello(data []byte) {
 		feats, _ = protocol.ParseMQTTFeatures(h.Features)
 	} else {
 		feats = protocol.ParseWSFeatures(h.Features)
+	}
+	if s.opts.Devices != nil {
+		patch := device.HelloPatch{
+			Transport: s.opts.Hello.Transport,
+		}
+		if reply.AudioParams != nil {
+			patch.Audio = &device.AudioMeta{
+				Format:        strings.ToLower(strings.TrimSpace(reply.AudioParams.Format)),
+				SampleRate:    reply.AudioParams.SampleRate,
+				Channels:      reply.AudioParams.Channels,
+				FrameDuration: reply.AudioParams.FrameDuration,
+			}
+		}
+		if feats.HasAEC {
+			aec := feats.AEC
+			patch.AEC = &aec
+		}
+		if feats.HasMCP {
+			mcpFlag := feats.MCP
+			patch.MCP = &mcpFlag
+		}
+		if feats.HasUDPProbe {
+			probeFlag := feats.UDPProbe
+			patch.UDPProbe = &probeFlag
+		}
+		s.opts.Devices.ObserveHelloPatch(s.opts.DeviceID, patch)
 	}
 	if feats.MCP && s.cfg.MCP.Enabled && s.cfg.MCP.Device.Enabled {
 		dc := mcp.NewDeviceClient(s.opts.SessionID, func(m protocol.MCPMessage) error {
@@ -638,8 +704,12 @@ func (s *Session) startASR(pcm []int16, epoch uint64) {
 		defer cancel()
 		start := time.Now()
 		text, err := s.opts.ASR.Transcribe(ctx, pcm, protocol.SampleRate)
+		dur := time.Since(start)
 		if s.opts.Metrics != nil {
-			s.opts.Metrics.Observe("asr", time.Since(start))
+			s.opts.Metrics.Observe("asr", dur)
+		}
+		if s.opts.Obs != nil {
+			s.opts.Obs.RecordLatency(s.opts.DeviceID, "asr", dur)
 		}
 		select {
 		case s.events <- event{kind: evASRResult, text: text, err: err, epoch: epoch}:
@@ -661,6 +731,13 @@ func (s *Session) handleASRResult(ev event) {
 		s.logger.Warn("asr failed", "session_id", s.opts.SessionID, "device_id", s.opts.DeviceID, "err", ev.err)
 		if s.opts.Metrics != nil {
 			s.opts.Metrics.Errors.Add(1)
+		}
+		if s.opts.Obs != nil {
+			code := "asr_error"
+			if errors.Is(ev.err, context.DeadlineExceeded) {
+				code = "asr_timeout"
+			}
+			s.opts.Obs.RecordStageError(s.opts.DeviceID, s.opts.SessionID, 0, "asr", code, "asr transcription failed")
 		}
 		return
 	}
@@ -709,6 +786,7 @@ func (s *Session) handleUserText(text string) {
 		if s.cfg.Chat.BargeIn == "asr" && s.listenMode != "manual" {
 			s.logger.Info("asr barge-in", "session_id", s.opts.SessionID, "device_id", s.opts.DeviceID)
 			s.confirmPending = nil
+			s.recordAbortOnce("aborted", "barge_in")
 			s.abortCurrent()
 			fromBargeIn = true
 		} else {
@@ -720,6 +798,7 @@ func (s *Session) handleUserText(text string) {
 		if !p.deadline.IsZero() && time.Now().After(p.deadline) {
 			s.logger.Info("confirm pending expired before reply", "session_id", s.opts.SessionID, "tool", p.toolName)
 			s.confirmPending = nil
+			s.recordPendingOutcome(p, "timeout", "confirm_timeout")
 		} else {
 			switch classifyConfirmReply(text) {
 			case decisionAccept:
@@ -733,6 +812,7 @@ func (s *Session) handleUserText(text string) {
 			default:
 				// Unrecognized/ambiguous reply drops pending (including staged radio) and starts a normal turn.
 				s.confirmPending = nil
+				s.recordPendingOutcome(p, "aborted", "confirm_replaced")
 			}
 		}
 	}
@@ -763,6 +843,13 @@ func (s *Session) startTurn(text string, fromBargeIn bool) {
 	s.nextTurnID++
 	turnID := s.nextTurnID
 	s.currentTurnID.Store(turnID)
+	s.turnLogicalID = turnID
+	s.turnStart = time.Now()
+	s.turnFirstAudio = false
+	s.turnReported = false
+	if s.opts.Obs != nil {
+		s.opts.Obs.RecordTurnStart(s.opts.DeviceID, s.opts.SessionID, turnID)
+	}
 	if fromBargeIn {
 		if w := s.cfg.Chat.AbortLateWindow.D(); w > 0 {
 			s.lateAbortUntil = time.Now().Add(w)
@@ -804,7 +891,7 @@ func (s *Session) startTurn(text string, fromBargeIn bool) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runTurn(turnCtx, turnID, tok, msgs, format, nil, false)
+		s.runTurn(turnCtx, turnID, turnID, tok, msgs, format, nil, false)
 	}()
 }
 
@@ -812,6 +899,21 @@ func (s *Session) startConfirmResume(p *pendingConfirm, accepted bool) {
 	s.nextTurnID++
 	turnID := s.nextTurnID
 	s.currentTurnID.Store(turnID)
+	if p.logicalTurnID != 0 {
+		s.turnLogicalID = p.logicalTurnID
+	} else if s.turnLogicalID == 0 {
+		s.turnLogicalID = turnID
+	}
+	if !p.turnStartedAt.IsZero() {
+		s.turnStart = p.turnStartedAt
+	} else if s.turnStart.IsZero() {
+		s.turnStart = time.Now()
+	}
+	s.turnReported = false
+	logicalTurnID := s.turnLogicalID
+	if logicalTurnID == 0 {
+		logicalTurnID = turnID
+	}
 	s.lateAbortUntil = time.Time{}
 	s.setTurnPhase(turnID, phaseConfirm)
 	turnCtx, cancel := context.WithCancel(s.connCtx)
@@ -837,7 +939,7 @@ func (s *Session) startConfirmResume(p *pendingConfirm, accepted bool) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runTurn(turnCtx, turnID, tok, msgs, format, p, accepted)
+		s.runTurn(turnCtx, turnID, logicalTurnID, tok, msgs, format, p, accepted)
 	}()
 }
 
@@ -860,8 +962,12 @@ func (s *Session) llmBudgetDefault() time.Duration {
 }
 
 // runTurn executes the LLM (with optional tool loop / confirm pause) -> TTS -> optional radio stream pipeline.
-func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToken, msgs []llm.Message, format string, resume *pendingConfirm, resumeAccepted bool) {
+func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint64, tok media.TurnToken, msgs []llm.Message, format string, resume *pendingConfirm, resumeAccepted bool) {
 	terminalSent := false
+	ttsErrorCode := ""
+	if resume != nil {
+		ttsErrorCode = resume.ttsErrorCode
+	}
 	defer func() {
 		if !terminalSent {
 			s.media.Cancel(tok)
@@ -916,9 +1022,13 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 		tctx, cancel := context.WithTimeout(ctx, ttsTimeout)
 		start := time.Now()
 		res, err := s.opts.TTS.Synthesize(tctx, speakText)
+		dur := time.Since(start)
 		cancel()
 		if s.opts.Metrics != nil {
-			s.opts.Metrics.Observe("tts", time.Since(start))
+			s.opts.Metrics.Observe("tts", dur)
+		}
+		if s.opts.Obs != nil {
+			s.opts.Obs.RecordLatency(s.opts.DeviceID, "tts", dur)
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -927,6 +1037,18 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 			s.logger.Warn("tts failed", "session_id", s.opts.SessionID, "turn", turnID, "err", err)
 			if s.opts.Metrics != nil {
 				s.opts.Metrics.Errors.Add(1)
+			}
+			code := "tts_error"
+			if errors.Is(err, context.DeadlineExceeded) {
+				code = "tts_timeout"
+			}
+			// Preserve a failed sentence across subsequent successful synthesis and
+			// confirmation pauses. Timeouts take precedence over other TTS errors.
+			if ttsErrorCode == "" || code == "tts_timeout" {
+				ttsErrorCode = code
+			}
+			if s.opts.Obs != nil {
+				s.opts.Obs.RecordStageError(s.opts.DeviceID, s.opts.SessionID, logicalTurnID, "tts", code, "tts synthesis failed")
 			}
 			return true
 		}
@@ -997,10 +1119,10 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 		}
 	}
 
-	sendTurnFinished := func(reply string, skipHistory bool) {
+	sendTurnFinished := func(reply string, skipHistory bool, llmFailed bool) {
 		terminalSent = true
 		select {
-		case s.events <- event{kind: evTurnFinished, turnID: turnID, mediaToken: tok, text: reply, skipHistory: skipHistory}:
+		case s.events <- event{kind: evTurnFinished, turnID: turnID, mediaToken: tok, text: reply, skipHistory: skipHistory, llmFailed: llmFailed, ttsErrorCode: ttsErrorCode}:
 		case <-s.connCtx.Done():
 		}
 	}
@@ -1024,6 +1146,7 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 
 		go func() {
 			splitter := dialog.NewSplitter()
+			llmStart := time.Now()
 			res, err := s.opts.LLM.Stream(ctx, msgs, nil, func(delta string) {
 				for _, sent := range splitter.Feed(delta) {
 					if sent == "" {
@@ -1036,6 +1159,9 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 					}
 				}
 			})
+			if s.opts.Obs != nil {
+				s.opts.Obs.RecordLatency(s.opts.DeviceID, "llm", time.Since(llmStart))
+			}
 			if rem := splitter.Flush(); rem != "" {
 				select {
 				case sentenceCh <- rem:
@@ -1059,16 +1185,21 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 		case <-time.After(2 * time.Second):
 			return
 		}
+		llmFailed := false
 		if res.err != nil && ctx.Err() == nil {
+			llmFailed = true
 			s.logger.Warn("llm failed", "session_id", s.opts.SessionID, "turn", turnID, "err", res.err)
 			if s.opts.Metrics != nil {
 				s.opts.Metrics.Errors.Add(1)
+			}
+			if s.opts.Obs != nil {
+				s.opts.Obs.RecordStageError(s.opts.DeviceID, s.opts.SessionID, logicalTurnID, "llm", "llm_error", "llm stream failed")
 			}
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		sendTurnFinished(strings.TrimSpace(res.full), false)
+		sendTurnFinished(strings.TrimSpace(res.full), false, llmFailed)
 		return
 	}
 
@@ -1131,7 +1262,8 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 				}
 				call := tools.CallContext{
 					SessionID:       s.opts.SessionID,
-					TurnID:          turnID,
+					DeviceID:        s.opts.DeviceID,
+					TurnID:          logicalTurnID,
 					Media:           s.media,
 					MediaToken:      tok,
 					ConfirmApproved: true,
@@ -1192,6 +1324,7 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 				question := fmt.Sprintf("Подтвердите выполнение действия %s. Скажите да или нет.", def.Original)
 				speakFullText(question)
 				audioWG.Wait()
+				p.ttsErrorCode = ttsErrorCode
 				if ctx.Err() != nil {
 					return false, true
 				}
@@ -1207,7 +1340,8 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 			}
 			call := tools.CallContext{
 				SessionID:  s.opts.SessionID,
-				TurnID:     turnID,
+				DeviceID:   s.opts.DeviceID,
+				TurnID:     logicalTurnID,
 				Media:      s.media,
 				MediaToken: tok,
 			}
@@ -1283,7 +1417,11 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 			reqTools = llmToolDefs
 		}
 
+		llmStart := time.Now()
 		res, err := s.opts.LLM.Stream(llmCtx, msgs, reqTools, nil)
+		if s.opts.Obs != nil {
+			s.opts.Obs.RecordLatency(s.opts.DeviceID, "llm", time.Since(llmStart))
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -1296,7 +1434,10 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 			if s.opts.Metrics != nil {
 				s.opts.Metrics.Errors.Add(1)
 			}
-			sendTurnFinished("", true)
+			if s.opts.Obs != nil {
+				s.opts.Obs.RecordStageError(s.opts.DeviceID, s.opts.SessionID, logicalTurnID, "llm", "llm_error", "llm stream failed")
+			}
+			sendTurnFinished("", true, true)
 			return
 		}
 
@@ -1356,21 +1497,22 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, tok media.TurnToke
 			SessionID: s.opts.SessionID,
 			Text:      req.StationName,
 		})
-		s.streamRadioTurn(ctx, turnID, req, format, encoder, enqueueFrame, &audioWG)
+		s.streamRadioTurn(ctx, turnID, logicalTurnID, req, format, encoder, enqueueFrame, &audioWG)
 		audioWG.Wait()
 		if ctx.Err() != nil {
 			return
 		}
-		sendTurnFinished("", true)
+		sendTurnFinished("", true, false)
 		return
 	}
 
-	sendTurnFinished(finalReply, false)
+	sendTurnFinished(finalReply, false, false)
 }
 
 func (s *Session) streamRadioTurn(
 	ctx context.Context,
 	turnID uint64,
+	logicalTurnID uint64,
 	req media.PlaybackRequest,
 	format string,
 	encoder audio.Encoder,
@@ -1391,10 +1533,22 @@ func (s *Session) streamRadioTurn(
 	if s.opts.Metrics != nil {
 		s.opts.Metrics.MediaStreams.Add(1)
 	}
+	if s.opts.Obs != nil {
+		s.opts.Obs.RecordRadio(s.opts.DeviceID, s.opts.SessionID, logicalTurnID, "radio_start", 0, false, "")
+	}
 	start := time.Now()
+	var streamErr error
 	defer func() {
+		dur := time.Since(start)
 		if s.opts.Metrics != nil {
-			s.opts.Metrics.Observe("media_stream", time.Since(start))
+			s.opts.Metrics.Observe("media_stream", dur)
+		}
+		if s.opts.Obs != nil {
+			if streamErr != nil && ctx.Err() == nil && !errors.Is(streamErr, context.DeadlineExceeded) {
+				s.opts.Obs.RecordRadio(s.opts.DeviceID, s.opts.SessionID, logicalTurnID, "radio_error", dur, true, "stream_error")
+			} else {
+				s.opts.Obs.RecordRadio(s.opts.DeviceID, s.opts.SessionID, logicalTurnID, "radio_stop", dur, false, "")
+			}
 		}
 	}()
 
@@ -1421,7 +1575,7 @@ func (s *Session) streamRadioTurn(
 		<-actDone
 	}()
 
-	err := s.opts.MediaStreamFn(streamCtx, req, func(frame []int16) bool {
+	streamErr = s.opts.MediaStreamFn(streamCtx, req, func(frame []int16) bool {
 		if streamCtx.Err() != nil {
 			return false
 		}
@@ -1443,8 +1597,8 @@ func (s *Session) streamRadioTurn(
 		}
 		return enqueueFrame(wire)
 	})
-	if err != nil && ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
-		s.logger.Warn("radio stream ended with error", "session_id", s.opts.SessionID, "turn", turnID, "err", err)
+	if streamErr != nil && ctx.Err() == nil && !errors.Is(streamErr, context.DeadlineExceeded) {
+		s.logger.Warn("radio stream ended with error", "session_id", s.opts.SessionID, "turn", turnID, "err", streamErr)
 	}
 	_ = audioWG
 }
@@ -1452,6 +1606,10 @@ func (s *Session) streamRadioTurn(
 func (s *Session) handleAudioStarted(turnID uint64) {
 	if turnID == s.currentTurnID.Load() {
 		s.lastPlayingTurnID = turnID
+		if !s.turnFirstAudio && !s.turnStart.IsZero() && s.opts.Obs != nil {
+			s.turnFirstAudio = true
+			s.opts.Obs.RecordLatency(s.opts.DeviceID, "first_audio", time.Since(s.turnStart))
+		}
 		s.setState("speaking")
 	}
 }
@@ -1490,6 +1648,14 @@ func (s *Session) handleConfirmPending(ev event) {
 		cp := req
 		ev.pending.playback = &cp
 	}
+	ev.pending.logicalTurnID = s.turnLogicalID
+	if ev.pending.logicalTurnID == 0 {
+		ev.pending.logicalTurnID = ev.turnID
+	}
+	ev.pending.turnStartedAt = s.turnStart
+	if ev.pending.turnStartedAt.IsZero() {
+		ev.pending.turnStartedAt = time.Now()
+	}
 	s.confirmPending = ev.pending
 	if s.turnCancel != nil {
 		s.turnCancel()
@@ -1503,6 +1669,44 @@ func (s *Session) handleConfirmPending(ev event) {
 	s.setState("listening")
 }
 
+func (s *Session) recordOutcomeOnce(turnID uint64, startedAt time.Time, outcome, reason string) {
+	if s.opts.Obs == nil || s.turnReported || turnID == 0 {
+		return
+	}
+	dur := time.Duration(0)
+	if !startedAt.IsZero() {
+		dur = time.Since(startedAt)
+		if dur < 0 {
+			dur = 0
+		}
+	}
+	s.turnReported = true
+	s.opts.Obs.RecordTurnOutcome(s.opts.DeviceID, s.opts.SessionID, turnID, outcome, dur, reason)
+}
+
+func (s *Session) recordAbortOnce(outcome, reason string) {
+	turnID := s.turnLogicalID
+	if turnID == 0 {
+		turnID = s.currentTurnID.Load()
+	}
+	s.recordOutcomeOnce(turnID, s.turnStart, outcome, reason)
+}
+
+func (s *Session) recordPendingOutcome(p *pendingConfirm, outcome, reason string) {
+	if p == nil {
+		return
+	}
+	turnID := p.logicalTurnID
+	if turnID == 0 {
+		turnID = s.turnLogicalID
+	}
+	startedAt := p.turnStartedAt
+	if startedAt.IsZero() {
+		startedAt = s.turnStart
+	}
+	s.recordOutcomeOnce(turnID, startedAt, outcome, reason)
+}
+
 func (s *Session) handleTurnAbort(ev event) {
 	if ev.turnID != s.currentTurnID.Load() || ev.mediaToken != s.currentMediaToken {
 		return
@@ -1512,16 +1716,39 @@ func (s *Session) handleTurnAbort(ev event) {
 		if s.opts.Metrics != nil {
 			s.opts.Metrics.LLMBudgetExceeded.Add(1)
 		}
+		s.recordAbortOnce("timeout", ev.reason)
+	} else {
+		s.recordAbortOnce("aborted", ev.reason)
 	}
 	s.abortCurrent()
 }
 
-func (s *Session) handleTurnFinished(turnID uint64, tok media.TurnToken, text string, skipHistory bool) {
+func (s *Session) handleTurnFinished(turnID uint64, tok media.TurnToken, text string, skipHistory bool, llmFailed bool, ttsErrorCode string) {
 	if turnID != s.currentTurnID.Load() {
 		return
 	}
 	if tok.Valid() && tok != s.currentMediaToken {
 		return
+	}
+	if s.opts.Obs != nil && !s.turnReported {
+		outcome := "ok"
+		reason := ""
+		if llmFailed {
+			outcome = "error"
+			reason = "llm_error"
+		}
+		if ttsErrorCode != "" {
+			outcome = "error"
+			reason = ttsErrorCode
+			if ttsErrorCode == "tts_timeout" {
+				outcome = "timeout"
+			}
+		}
+		logicalTurnID := s.turnLogicalID
+		if logicalTurnID == 0 {
+			logicalTurnID = turnID
+		}
+		s.recordOutcomeOnce(logicalTurnID, s.turnStart, outcome, reason)
 	}
 	_ = s.sendJSON(protocol.TTSMessage{Type: "tts", State: "stop", SessionID: s.opts.SessionID})
 	if !skipHistory {
@@ -1564,9 +1791,10 @@ func (s *Session) handleTurnFinished(turnID uint64, tok media.TurnToken, text st
 func (s *Session) handleAbort() {
 	cur := s.currentTurnID.Load()
 	if cur == 0 {
-		if s.confirmPending != nil {
+		if p := s.confirmPending; p != nil {
 			s.logger.Debug("abort cleared confirm pending in idle", "session_id", s.opts.SessionID)
 			s.confirmPending = nil
+			s.recordPendingOutcome(p, "aborted", "abort")
 		} else {
 			s.logger.Debug("abort in idle ignored", "session_id", s.opts.SessionID)
 		}
@@ -1580,6 +1808,7 @@ func (s *Session) handleAbort() {
 	}
 	s.logger.Info("abort current turn", "session_id", s.opts.SessionID, "turn", cur)
 	s.confirmPending = nil
+	s.recordAbortOnce("aborted", "abort")
 	s.abortCurrent()
 }
 

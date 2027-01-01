@@ -39,6 +39,7 @@ type Result struct {
 // CallContext carries per-invocation session metadata.
 type CallContext struct {
 	SessionID       string
+	DeviceID        string
 	TurnID          uint64
 	Media           *media.Controller
 	MediaToken      media.TurnToken

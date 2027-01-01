@@ -42,7 +42,7 @@ func (p *Provider) callWeather(ctx context.Context, args json.RawMessage) (tools
 	if err != nil {
 		return tools.Result{IsError: true}, err
 	}
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.publicClient.Do(req)
 	if err != nil {
 		return tools.Result{IsError: true}, fmt.Errorf("geocoding request: %w", err)
 	}
@@ -72,7 +72,7 @@ func (p *Provider) callWeather(ctx context.Context, args json.RawMessage) (tools
 	if err != nil {
 		return tools.Result{IsError: true}, err
 	}
-	fresp, err := p.httpClient.Do(freq)
+	fresp, err := p.publicClient.Do(freq)
 	if err != nil {
 		return tools.Result{IsError: true}, fmt.Errorf("forecast request: %w", err)
 	}

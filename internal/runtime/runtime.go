@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/asr"
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
@@ -13,6 +14,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/llm"
 	"github.com/merlex/xiaozhi-esp32-server/internal/mcp"
 	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
+	"github.com/merlex/xiaozhi-esp32-server/internal/observability"
 	"github.com/merlex/xiaozhi-esp32-server/internal/sessionreg"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tts"
@@ -21,6 +23,7 @@ import (
 // Deps is an immutable snapshot of config + providers + shared stores.
 type Deps struct {
 	Cfg      *config.Config
+	Revision string
 	ASR      asr.Recognizer
 	LLM      llm.Chatter
 	TTS      tts.Synthesizer
@@ -30,10 +33,54 @@ type Deps struct {
 	Devices  *device.Registry
 	Sessions *sessionreg.Registry
 	Metrics  *metrics.Metrics
+	Obs      *observability.Collector
 	Logger   *slog.Logger
 
+	stateMu   sync.Mutex
+	activated bool
+	closed    bool
 	closeOnce sync.Once
 	onClose   func() // optional hook for tests
+}
+
+// Activate starts snapshot-owned MCP connections once if the snapshot has not been closed.
+// Calling Activate after Close is a safe no-op.
+func (d *Deps) Activate(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	d.stateMu.Lock()
+	if d.closed || d.activated {
+		d.stateMu.Unlock()
+		return
+	}
+	d.activated = true
+	mgr := d.MCP
+	enabled := d.Cfg != nil && d.Cfg.MCP.Enabled
+	d.stateMu.Unlock()
+	if enabled && mgr != nil {
+		mgr.Start(ctx)
+	}
+}
+
+// ActivateAsync starts snapshot-owned MCP connections in a background goroutine
+// tracked by MCP.Close so publishing a snapshot never blocks on offline MCP servers.
+func (d *Deps) ActivateAsync() {
+	if d == nil {
+		return
+	}
+	d.stateMu.Lock()
+	if d.closed || d.activated {
+		d.stateMu.Unlock()
+		return
+	}
+	d.activated = true
+	mgr := d.MCP
+	enabled := d.Cfg != nil && d.Cfg.MCP.Enabled
+	d.stateMu.Unlock()
+	if enabled && mgr != nil {
+		mgr.StartAsync()
+	}
 }
 
 // Close tears down snapshot-owned resources (such as stdio/HTTP MCP servers) idempotently.
@@ -41,6 +88,9 @@ func (d *Deps) Close() {
 	if d == nil {
 		return
 	}
+	d.stateMu.Lock()
+	d.closed = true
+	d.stateMu.Unlock()
 	d.closeOnce.Do(func() {
 		if d.MCP != nil {
 			d.MCP.Close()
@@ -55,11 +105,27 @@ func (d *Deps) Close() {
 // without introducing import cycles.
 type ExtraProvidersFunc func(cfg *config.Config, logger *slog.Logger, m *metrics.Metrics) []tools.Provider
 
-// BuildOption configures Build.
+// BuildOption configures Build / Prepare.
 type BuildOption func(*buildOptions)
 
 type buildOptions struct {
 	extraProviders []tools.Provider
+	revision       string
+	obs            *observability.Collector
+}
+
+// WithObservability attaches the observability collector to the snapshot and tool registry.
+func WithObservability(obs *observability.Collector) BuildOption {
+	return func(o *buildOptions) {
+		o.obs = obs
+	}
+}
+
+// WithRevision attaches the config revision string to the built Deps snapshot.
+func WithRevision(rev string) BuildOption {
+	return func(o *buildOptions) {
+		o.revision = rev
+	}
 }
 
 // WithToolProviders adds additional tool providers (e.g. builtin weather/news/search/radio)
@@ -70,8 +136,10 @@ func WithToolProviders(providers ...tools.Provider) BuildOption {
 	}
 }
 
-// Build constructs providers for cfg.
-func Build(cfg *config.Config, logger *slog.Logger, history *dialog.Store, devices *device.Registry, sessions *sessionreg.Registry, m *metrics.Metrics, opts ...BuildOption) (*Deps, error) {
+// Prepare constructs providers and local dependencies for cfg WITHOUT starting
+// external MCP subprocesses or HTTP connections. Call Activate or ActivateAsync
+// only after persisting and publishing the snapshot.
+func Prepare(cfg *config.Config, logger *slog.Logger, history *dialog.Store, devices *device.Registry, sessions *sessionreg.Registry, m *metrics.Metrics, opts ...BuildOption) (*Deps, error) {
 	var bo buildOptions
 	for _, opt := range opts {
 		if opt != nil {
@@ -91,17 +159,30 @@ func Build(cfg *config.Config, logger *slog.Logger, history *dialog.Store, devic
 		return nil, err
 	}
 	mcpMgr := mcp.NewManager(cfg.MCP, logger)
-	if cfg.MCP.Enabled {
-		mcpMgr.Start(context.Background())
-	}
 	providers := append([]tools.Provider(nil), bo.extraProviders...)
 	providers = append(providers, mcpMgr.Providers()...)
 	reg := tools.NewRegistry(cfg.MCP, logger, m, providers...)
+	if bo.obs != nil {
+		obs := bo.obs
+		reg.SetObserver(func(call tools.CallContext, toolName string, dur time.Duration, isErr bool) {
+			obs.RecordToolCall(call.DeviceID, call.SessionID, call.TurnID, toolName, dur, isErr)
+		})
+	}
 	return &Deps{
-		Cfg: cfg, ASR: a, LLM: l, TTS: t,
+		Cfg: cfg, Revision: bo.revision, ASR: a, LLM: l, TTS: t,
 		MCP: mcpMgr, Tools: reg,
-		History: history, Devices: devices, Sessions: sessions, Metrics: m, Logger: logger,
+		History: history, Devices: devices, Sessions: sessions, Metrics: m, Obs: bo.obs, Logger: logger,
 	}, nil
+}
+
+// Build constructs providers for cfg and activates MCP servers immediately.
+func Build(cfg *config.Config, logger *slog.Logger, history *dialog.Store, devices *device.Registry, sessions *sessionreg.Registry, m *metrics.Metrics, opts ...BuildOption) (*Deps, error) {
+	deps, err := Prepare(cfg, logger, history, devices, sessions, m, opts...)
+	if err != nil {
+		return nil, err
+	}
+	deps.Activate(context.Background())
+	return deps, nil
 }
 
 type refEntry struct {
