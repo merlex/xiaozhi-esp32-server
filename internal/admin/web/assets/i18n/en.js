@@ -284,6 +284,9 @@ export const en = {
     'skills.resetDone': 'Fields reset to base YAML values (for new sessions).',
     'skills.resetConfirm': 'Reset overridden settings back to base YAML values?',
     'skills.originLabel': 'Origin',
+    'skills.reconnectSessions': 'Reconnect sessions',
+    'skills.reconnectConfirm': 'Disconnect all active device sessions so they reconnect with the latest settings?',
+    'skills.reconnectedNotice': 'Triggered reconnect for {count} active session(s).',
 
     'devices.online': 'Online: {count}',
     'devices.total': 'Total known: {count}',
@@ -311,6 +314,8 @@ export const en = {
     'devices.colTurns': 'Turns',
     'devices.colRevision': 'Revision',
     'devices.colSince': 'Connected at',
+    'devices.reconnectSession': 'Reconnect',
+    'devices.sessionReconnected': 'Session disconnected so the device can reconnect with updated settings.',
 
     'events.periodAria': 'Period',
     'events.hours6': '6 hours',

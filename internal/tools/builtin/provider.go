@@ -116,7 +116,7 @@ func (p *Provider) List(_ context.Context) ([]tools.ToolDef, error) {
 		defs = append(defs, searchToolDef())
 	}
 	if p.cfg != nil && p.cfg.Media.Enabled {
-		defs = append(defs, playRadioToolDef(), stopMediaToolDef())
+		defs = append(defs, playRadioToolDef(p.cfg.Media.Stations), stopMediaToolDef())
 	}
 	return defs, nil
 }

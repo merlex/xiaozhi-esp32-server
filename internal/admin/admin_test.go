@@ -14,15 +14,17 @@ import (
 )
 
 type fakeBackend struct {
-	reloads    int
-	reloadErr  error
-	probeBlock chan struct{}
-	probeEnter chan struct{}
-	queryBlock chan struct{}
-	queryEnter chan struct{}
-	mu         sync.Mutex
-	lastPatch  string
-	lastTest   string
+	reloads         int
+	reloadErr       error
+	probeBlock      chan struct{}
+	probeEnter      chan struct{}
+	queryBlock      chan struct{}
+	queryEnter      chan struct{}
+	mu              sync.Mutex
+	lastPatch       string
+	lastTest        string
+	disconnectedID  string
+	disconnectedAll int
 }
 
 func (f *fakeBackend) Status() map[string]any {
@@ -38,6 +40,17 @@ func (f *fakeBackend) DeviceDetail(id string) (any, bool) {
 	return nil, false
 }
 func (f *fakeBackend) Sessions() any { return []map[string]any{{"session_id": "s1"}} }
+func (f *fakeBackend) DisconnectSession(sid string) bool {
+	if sid == "s1" {
+		f.disconnectedID = sid
+		return true
+	}
+	return false
+}
+func (f *fakeBackend) DisconnectAllSessions() int {
+	f.disconnectedAll++
+	return 1
+}
 func (f *fakeBackend) MaskedConfig() any {
 	return map[string]any{"llm": map[string]any{"api_key": "***"}}
 }
@@ -258,6 +271,21 @@ func TestAdminShellAndAuth(t *testing.T) {
 	}
 	if code, _ := do(http.MethodGet, "/admin/api/sessions", ""); code != 200 {
 		t.Fatalf("sessions = %d", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/sessions/disconnect", ""); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET sessions/disconnect = %d, want 405", code)
+	}
+	if code, m := do(http.MethodPost, "/admin/api/sessions/disconnect", ""); code != 200 || m["disconnected"] != float64(1) || b.disconnectedAll != 1 {
+		t.Fatalf("POST sessions/disconnect = %d %+v", code, m)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/sessions/s1/disconnect", ""); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET sessions/s1/disconnect = %d, want 405", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/sessions/missing/disconnect", ""); code != http.StatusNotFound {
+		t.Fatalf("POST sessions/missing/disconnect = %d, want 404", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/sessions/s1/disconnect", ""); code != 200 || b.disconnectedID != "s1" {
+		t.Fatalf("POST sessions/s1/disconnect = %d id=%q", code, b.disconnectedID)
 	}
 	if code, _ := do(http.MethodGet, "/admin/api/config", ""); code != 200 {
 		t.Fatalf("config = %d", code)

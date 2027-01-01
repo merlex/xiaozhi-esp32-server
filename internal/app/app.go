@@ -252,6 +252,10 @@ func (a *App) DeviceDetail(deviceID string) (any, bool) {
 
 func (a *App) Sessions() any { return a.sessions.List() }
 
+func (a *App) DisconnectSession(sid string) bool { return a.sessions.Disconnect(sid) }
+
+func (a *App) DisconnectAllSessions() int { return a.sessions.DisconnectAll() }
+
 func (a *App) MaskedConfig() any { return a.prov.Get().Cfg.Masked() }
 
 func (a *App) TestProviders(ctx context.Context) map[string]any {

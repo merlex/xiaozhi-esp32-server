@@ -115,7 +115,7 @@ async function openDeviceModal(ctx, deviceId) {
     ${sessions.length === 0 ? `<p class="muted">${esc(t('devices.noActiveSessions'))}</p>` : `
       <div class="table-wrap">
         <table>
-          <thead><tr><th>${esc(t('devices.colSessionId'))}</th><th>${esc(t('devices.colTransport'))}</th><th>${esc(t('devices.colState'))}</th><th class="num">${esc(t('devices.colTurns'))}</th><th>${esc(t('devices.colRevision'))}</th><th>${esc(t('devices.colSince'))}</th></tr></thead>
+          <thead><tr><th>${esc(t('devices.colSessionId'))}</th><th>${esc(t('devices.colTransport'))}</th><th>${esc(t('devices.colState'))}</th><th class="num">${esc(t('devices.colTurns'))}</th><th>${esc(t('devices.colRevision'))}</th><th>${esc(t('devices.colSince'))}</th><th></th></tr></thead>
           <tbody>
             ${sessions.map((s) => `
               <tr>
@@ -125,6 +125,7 @@ async function openDeviceModal(ctx, deviceId) {
                 <td class="num">${esc(s.turns)}</td>
                 <td class="mono">${esc(s.config_revision || '—')}</td>
                 <td>${esc(fmtTime(s.since))}</td>
+                <td><button type="button" class="btn btn-sm" data-disc-sid="${esc(s.session_id)}">${esc(t('devices.reconnectSession'))}</button></td>
               </tr>
             `).join('')}
           </tbody>
@@ -135,8 +136,22 @@ async function openDeviceModal(ctx, deviceId) {
       <button type="button" class="btn" id="dd-close">${esc(t('common.close'))}</button>
     </div>
   `;
-  ctx.openModal(t('devices.detailTitle', { id: deviceId }), html);
-  document.getElementById('dd-close').onclick = ctx.closeModal;
-  document.getElementById('dd-events').onclick = () => { ctx.closeModal(); ctx.navigate('events', { deviceId }); };
-  document.getElementById('dd-stats').onclick = () => { ctx.closeModal(); ctx.navigate('stats', { deviceId }); };
+  const modalId = ctx.openModal(t('devices.detailTitle', { id: deviceId }), html);
+  document.getElementById('dd-close').onclick = () => ctx.closeModal(modalId);
+  document.getElementById('dd-events').onclick = () => { ctx.closeModal(modalId); ctx.navigate('events', { deviceId }); };
+  document.getElementById('dd-stats').onclick = () => { ctx.closeModal(modalId); ctx.navigate('stats', { deviceId }); };
+  document.querySelectorAll('[data-disc-sid]').forEach((btn) => {
+    btn.onclick = async () => {
+      const sid = btn.dataset.discSid;
+      try {
+        await apiFetch('/admin/api/sessions/' + encodeURIComponent(sid) + '/disconnect', { method: 'POST' });
+        if (ctx.isStale()) return;
+        ctx.showNotice(t('devices.sessionReconnected'), 'ok');
+        ctx.closeModal(modalId);
+        ctx.refresh();
+      } catch (e) {
+        if (!ctx.isStale()) ctx.showNotice(e.message, 'err');
+      }
+    };
+  });
 }

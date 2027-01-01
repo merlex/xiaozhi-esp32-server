@@ -20,6 +20,8 @@ Failed auth attempts are rate-limited per client IP (10 failures/minute -> `429 
 | `GET /admin/api/status` | Process-wide counters & metrics since startup (`uptime_sec`, `goroutines`, `rss_bytes`, `heap_alloc`, `active_sessions`, `total_sessions`, `turns`, `errors`, `stages`, etc.). |
 | `GET /admin/api/devices` | Array of known devices sorted by `last_seen` desc. Backward-compatible array shape enriched with `online`, `active_sessions`, `board_model`, `firmware_version`, `last_transport`, `last_revision`, `audio_params`, `capabilities`, `ota_updated_at`, `hello_updated_at`. |
 | `GET /admin/api/sessions` | Active sessions snapshot (`session_id`, `device_id`, `transport`, `state`, `since`, `last_activity`, `turns`, `config_revision`). |
+| `POST /admin/api/sessions/disconnect` | Disconnect all active sessions so devices reconnect with the latest settings snapshot (`{"ok": true, "disconnected": <n>}`). |
+| `POST /admin/api/sessions/{id}/disconnect` | Disconnect one active session by `session_id` (`200 {"ok": true}` or `404` if not found). |
 | `GET /admin/api/config` | Effective configuration with all secrets masked as `***`. |
 | `POST /admin/api/providers/test` | Live probe of LLM / TTS / ASR providers. |
 | `GET /admin/api/mcp/servers` | Runtime status of configured MCP servers (`name`, `transport`, `enabled`, `status`, `tool_count`, `error`). |

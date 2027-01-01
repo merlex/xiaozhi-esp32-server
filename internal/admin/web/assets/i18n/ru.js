@@ -284,6 +284,9 @@ export const ru = {
     'skills.resetDone': 'Поля сброшены к значениям из базового YAML (для новых сессий).',
     'skills.resetConfirm': 'Сбросить изменённые настройки к значениям из базового YAML?',
     'skills.originLabel': 'Источник',
+    'skills.reconnectSessions': 'Переподключить сессии',
+    'skills.reconnectConfirm': 'Отключить все активные сессии устройств, чтобы они переподключились с новыми настройками?',
+    'skills.reconnectedNotice': 'Инициировано переподключение сессий: {count}.',
 
     'devices.online': 'Онлайн: {count}',
     'devices.total': 'Всего известных: {count}',
@@ -311,6 +314,8 @@ export const ru = {
     'devices.colTurns': 'Реплик',
     'devices.colRevision': 'Ревизия',
     'devices.colSince': 'Подключена',
+    'devices.reconnectSession': 'Переподключить',
+    'devices.sessionReconnected': 'Сессия отключена для переподключения с актуальными настройками.',
 
     'events.periodAria': 'Период',
     'events.hours6': '6 часов',

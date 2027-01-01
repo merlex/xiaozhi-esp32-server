@@ -20,11 +20,12 @@ type Info struct {
 
 // Registry tracks live sessions for the admin API.
 type Registry struct {
-	mu sync.Mutex
-	m  map[string]*Info
+	mu      sync.Mutex
+	m       map[string]*Info
+	closers map[string]func()
 }
 
-func New() *Registry { return &Registry{m: map[string]*Info{}} }
+func New() *Registry { return &Registry{m: map[string]*Info{}, closers: map[string]func(){}} }
 
 func (r *Registry) Add(sid, deviceID, transport string) {
 	r.AddWithRevision(sid, deviceID, transport, "")
@@ -45,6 +46,48 @@ func (r *Registry) AddWithRevision(sid, deviceID, transport, revision string) {
 	r.mu.Unlock()
 }
 
+// SetCloser registers a disconnect callback for an active session.
+func (r *Registry) SetCloser(sid string, fn func()) {
+	r.mu.Lock()
+	if _, ok := r.m[sid]; ok && fn != nil {
+		r.closers[sid] = fn
+	}
+	r.mu.Unlock()
+}
+
+// Disconnect triggers the registered disconnect callback for sid without holding r.mu.
+func (r *Registry) Disconnect(sid string) bool {
+	r.mu.Lock()
+	fn, ok := r.closers[sid]
+	if ok {
+		delete(r.closers, sid)
+	}
+	_, exists := r.m[sid]
+	r.mu.Unlock()
+	if !exists || fn == nil {
+		return false
+	}
+	fn()
+	return true
+}
+
+// DisconnectAll triggers disconnect callbacks for all active sessions without holding r.mu.
+func (r *Registry) DisconnectAll() int {
+	r.mu.Lock()
+	fns := make([]func(), 0, len(r.closers))
+	for sid, fn := range r.closers {
+		if fn != nil {
+			fns = append(fns, fn)
+		}
+		delete(r.closers, sid)
+	}
+	r.mu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+	return len(fns)
+}
+
 func (r *Registry) Update(sid string, fn func(*Info)) {
 	r.mu.Lock()
 	if i, ok := r.m[sid]; ok {
@@ -56,6 +99,7 @@ func (r *Registry) Update(sid string, fn func(*Info)) {
 func (r *Registry) Remove(sid string) {
 	r.mu.Lock()
 	delete(r.m, sid)
+	delete(r.closers, sid)
 	r.mu.Unlock()
 }
 

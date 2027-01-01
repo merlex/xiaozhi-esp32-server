@@ -1394,6 +1394,15 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint
 		}
 	}
 
+	lastUserText := ""
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			lastUserText = msgs[i].Content
+			break
+		}
+	}
+	retriedMediaGuard := false
+	skipHistoryOnFinish := false
 	var finalReply string
 	for {
 		if ctx.Err() != nil {
@@ -1458,7 +1467,34 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint
 			continue
 		}
 
-		finalReply = strings.TrimSpace(res.Content)
+		candidate := strings.TrimSpace(res.Content)
+		if round == 0 && allowTools && candidate != "" {
+			if claim := detectUnverifiedMediaClaim(lastUserText, candidate, roundCatalog); claim != "" {
+				toolName := "builtin__play_radio"
+				fallback := "Не удалось запустить радио. Повторите запрос."
+				if claim == "stop_media" {
+					toolName = "builtin__stop_media"
+					fallback = "Не удалось остановить радио. Повторите запрос."
+				}
+				if !retriedMediaGuard {
+					retriedMediaGuard = true
+					s.logger.Warn("llm claimed media action without tool call; retrying",
+						"session_id", s.opts.SessionID, "turn", turnID, "expected_tool", toolName)
+					msgs = append(msgs,
+						llm.Message{Role: "assistant", Content: candidate},
+						llm.Message{Role: "system", Content: "Ошибка: текстовый ответ не включает и не останавливает радио. Ты не вызвал ни одного инструмента. Вызови " + toolName + " прямо сейчас или честно сообщи, если не можешь выполнить запрос."},
+					)
+					continue
+				}
+				s.logger.Warn("llm claimed media action without tool call after retry",
+					"session_id", s.opts.SessionID, "turn", turnID, "expected_tool", toolName)
+				finalReply = fallback
+				skipHistoryOnFinish = true
+				break
+			}
+		}
+
+		finalReply = candidate
 		break
 	}
 
@@ -1506,7 +1542,60 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint
 		return
 	}
 
-	sendTurnFinished(finalReply, false, false)
+	sendTurnFinished(finalReply, skipHistoryOnFinish, false)
+}
+
+func normalizeMediaGuardText(s string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "ё", "е")
+}
+
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// detectUnverifiedMediaClaim detects assistant replies that claim online radio
+// was started or stopped without an actual tool_call in round 0.
+func detectUnverifiedMediaClaim(userText, reply string, catalog *tools.Catalog) string {
+	if catalog == nil {
+		return ""
+	}
+	nr := normalizeMediaGuardText(reply)
+	if nr == "" {
+		return ""
+	}
+	if containsAny(nr, "?", "не удалось", "не наш", "не найдена", "не найдено", "не могу", "ошибк", "недоступ", "отключен", "failed", "not found", "cannot", "unable") {
+		return ""
+	}
+	if _, hasStop := catalog.Lookup("builtin__stop_media"); hasStop {
+		if containsAny(nr,
+			"радио остановлено", "остановил радио", "останавливаю радио",
+			"выключил радио", "выключаю радио", "отключил радио",
+			"остановил воспроизведение", "останавливаю воспроизведение",
+			"radio stopped", "stopped radio", "stopped playback",
+		) {
+			return "stop_media"
+		}
+	}
+	if _, hasPlay := catalog.Lookup("builtin__play_radio"); hasPlay {
+		if !containsAny(nr, "включил", "включаю", "запустил", "запускаю", "playing ", "turned on", "started radio") {
+			return ""
+		}
+		// Never interfere with non-media device controls (volume, lights, brightness, etc.).
+		if containsAny(nr, "громкост", "свет", "ламп", "яркост", "розетк", "кондиционер", "volume", "brightness", "light") {
+			return ""
+		}
+		nu := normalizeMediaGuardText(userText)
+		if containsAny(nu, "радио", "radio", "музык", "music", "включ", "постав", "запуст", "play", "рок", "rock", "джаз", "jazz", "станц") ||
+			containsAny(nr, "радио", "radio", " fm", "рок", "rock") {
+			return "play_radio"
+		}
+	}
+	return ""
 }
 
 func (s *Session) streamRadioTurn(

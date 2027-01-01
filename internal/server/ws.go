@@ -171,6 +171,10 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 	deps.Devices.TouchSession(deviceID, r.RemoteAddr, "websocket", deps.Revision)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	deps.Sessions.SetCloser(sid, func() {
+		cancel()
+		_ = out.Close()
+	})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

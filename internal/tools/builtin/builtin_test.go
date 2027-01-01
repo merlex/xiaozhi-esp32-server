@@ -240,6 +240,68 @@ func TestPublicNewsBlockedOnPrivateWhileSearchAllowedExplicitly(t *testing.T) {
 	}
 }
 
+func TestLocalRadioMatchingIDHyphensYoAndToolHint(t *testing.T) {
+	stations := []config.RadioStationConfig{
+		{
+			ID:      "hard-rock",
+			Name:    "Best of Rock FM",
+			URL:     "https://ex/rock.mp3",
+			Aliases: []string{"рок", "хард рок", "лёгкий рок"},
+			Enabled: true,
+		},
+		{
+			ID:      "disabled-jazz",
+			Name:    "Hidden Jazz",
+			URL:     "https://ex/jazz.mp3",
+			Enabled: false,
+		},
+	}
+
+	// "hardrock" matches id "hard-rock" as exact match.
+	if m := matchLocalStations(stations, "hardrock"); len(m) != 1 || m[0].ID != "hard-rock" {
+		t.Fatalf("hardrock should match id hard-rock, got %+v", m)
+	}
+	// "хард-рок" matches alias "хард рок" as exact match.
+	if m := matchLocalStations(stations, "хард-рок"); len(m) != 1 || m[0].ID != "hard-rock" {
+		t.Fatalf("хард-рок should match alias хард рок, got %+v", m)
+	}
+	// "легкий рок" matches alias "лёгкий рок" (ё -> е).
+	if m := matchLocalStations(stations, "легкий рок"); len(m) != 1 || m[0].ID != "hard-rock" {
+		t.Fatalf("легкий рок should match лёгкий рок, got %+v", m)
+	}
+	// List() includes enabled local station names/aliases hint and omits disabled stations.
+	cfg := config.Default()
+	cfg.Media.Enabled = true
+	cfg.Media.Stations = stations
+	p := NewProvider(cfg)
+	defs, err := p.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, d := range defs {
+		if d.Original == "play_radio" {
+			found = true
+			if !strings.Contains(d.Description, "Best of Rock FM") || strings.Contains(d.Description, "Hidden Jazz") {
+				t.Fatalf("unexpected play_radio description: %q", d.Description)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("builtin__play_radio not listed")
+	}
+
+	// Calling play_radio with empty query falls back to tag matching.
+	mc := media.NewController()
+	tok := mc.StartTurn(1)
+	cfg.Media.RadioBrowserEnabled = false
+	res, err := p.Call(context.Background(), tools.CallContext{Media: mc, MediaToken: tok}, "play_radio", json.RawMessage(`{"tag":"hardrock"}`))
+	// Either preflight fails on fake URL (meaning local match succeeded!) — verify error mentions station name.
+	if res.Content == "" || !strings.Contains(res.Content, "Best of Rock FM") {
+		t.Fatalf("expected tag fallback to match Best of Rock FM, got res=%+v err=%v", res, err)
+	}
+}
+
 func TestTavilyCrossOriginRedirectDoesNotLeakAPIKey(t *testing.T) {
 	var leaked atomic.Bool
 	var secondHits atomic.Int32

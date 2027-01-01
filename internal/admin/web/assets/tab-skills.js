@@ -217,6 +217,7 @@ export async function renderSkills(ctx) {
       </div>
       <div class="toolbar-group">
         <span class="badge badge-muted mono">rev: ${esc(settings.revision)}</span>
+        <button id="sk-reconnect" class="btn btn-secondary">${esc(t('skills.reconnectSessions'))}</button>
         <button id="sk-refresh" class="btn">${esc(t('common.refresh'))}</button>
       </div>
     </div>
@@ -317,6 +318,15 @@ export async function renderSkills(ctx) {
   }
 
   ctx.container.querySelector('#sk-refresh')?.addEventListener('click', () => ctx.refresh());
+  ctx.container.querySelector('#sk-reconnect')?.addEventListener('click', async () => {
+    if (!confirm(t('skills.reconnectConfirm'))) return;
+    try {
+      const r = await apiFetch('/admin/api/sessions/disconnect', { method: 'POST' });
+      if (!ctx.isStale()) ctx.showNotice(t('skills.reconnectedNotice', { count: r.disconnected || 0 }), 'ok');
+    } catch (e) {
+      if (!ctx.isStale()) ctx.showNotice(e.message, 'err');
+    }
+  });
   ctx.container.querySelector('#sk-add')?.addEventListener('click', () => openTypePicker(ctx, currentSettings, savePatch));
   ctx.container.querySelector('#sk-global')?.addEventListener('click', () => openGlobalSettings(ctx, currentSettings, savePatch));
   ctx.container.querySelector('#sk-catalog')?.addEventListener('click', () => openCatalogModal(ctx, mcpTools || []));

@@ -984,3 +984,134 @@ func TestConfirmRefusesIfToolRemovedOrChangedBeforeAccept(t *testing.T) {
 		t.Fatalf("expected removed confirm tool to be refused: calls=%v sawRefusal=%v", prov.callNames(), sawRefusal)
 	}
 }
+
+func TestHallucinatedRadioClaimRetriesAndExecutesTool(t *testing.T) {
+	checkNoLeaks(t)
+
+	var streamStarted atomic.Int32
+	prov := &fakeToolProvider{
+		defs: []tools.ToolDef{{Name: "play_radio", Provider: "builtin", SessionOnly: true}},
+		fn: func(_ context.Context, call tools.CallContext, _ string, _ json.RawMessage) (tools.Result, error) {
+			_ = call.Media.SetPending(call.MediaToken, media.PlaybackRequest{
+				StationName: "Best of Rock FM",
+				StreamURL:   "https://radio.example/rock.mp3",
+			})
+			return tools.Result{Content: "Станция подготовлена: Best of Rock FM."}, nil
+		},
+	}
+	env := newToolTestEnv(t, prov, nil)
+	env.sess.opts.MediaStreamFn = func(ctx context.Context, _ media.PlaybackRequest, onFrame func([]int16) bool) error {
+		streamStarted.Add(1)
+		_ = onFrame(make([]int16, protocol.SamplesPerFrame))
+		return nil
+	}
+	attachTools(env, prov)
+
+	var step atomic.Int32
+	var sawCorrection atomic.Bool
+	env.llm.setWithTools(func(_ context.Context, msgs []llm.Message, _ []llm.ToolDef, _ func(string)) (llm.StreamResult, error) {
+		switch step.Add(1) {
+		case 1:
+			// Simulate LLM hallucinating completion without a tool call.
+			return llm.StreamResult{Content: "Включил Hard Rock."}, nil
+		case 2:
+			for _, m := range msgs {
+				if m.Role == "system" && strings.Contains(m.Content, "builtin__play_radio") {
+					sawCorrection.Store(true)
+				}
+			}
+			return llm.StreamResult{
+				ToolCalls: []llm.ToolCall{{
+					ID:       "r1",
+					Type:     "function",
+					Function: llm.ToolFunction{Name: "builtin__play_radio", Arguments: `{"query":"hardrock"}`},
+				}},
+			}, nil
+		default:
+			return llm.StreamResult{Content: "Включаю Best of Rock FM."}, nil
+		}
+	})
+
+	env.hello("opus")
+	waitFor(t, env.out.jsonCh, "hello", func(m map[string]any) bool { return m["type"] == "hello" })
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "Алекса включи hardrock"})
+	waitFor(t, env.out.jsonCh, "tts stop", func(m map[string]any) bool { return m["type"] == "tts" && m["state"] == "stop" })
+	env.waitTurnIdle(t)
+
+	if !sawCorrection.Load() {
+		t.Fatal("expected corrective system message mentioning builtin__play_radio on retry")
+	}
+	if len(prov.callNames()) != 1 || prov.callNames()[0] != "play_radio" {
+		t.Fatalf("expected play_radio called once after retry, got %v", prov.callNames())
+	}
+	if streamStarted.Load() != 1 {
+		t.Fatalf("expected radio stream started after retry, got %d", streamStarted.Load())
+	}
+}
+
+func TestHallucinatedRadioClaimTwiceFallsBackWithoutPoisoningHistory(t *testing.T) {
+	checkNoLeaks(t)
+
+	prov := &fakeToolProvider{
+		defs: []tools.ToolDef{{Name: "play_radio", Provider: "builtin", SessionOnly: true}},
+		fn: func(_ context.Context, _ tools.CallContext, _ string, _ json.RawMessage) (tools.Result, error) {
+			return tools.Result{Content: "ok"}, nil
+		},
+	}
+	env := newToolTestEnv(t, prov, nil)
+	attachTools(env, prov)
+
+	var calls atomic.Int32
+	env.llm.setWithTools(func(_ context.Context, _ []llm.Message, _ []llm.ToolDef, _ func(string)) (llm.StreamResult, error) {
+		calls.Add(1)
+		return llm.StreamResult{Content: "Включил Hard Rock."}, nil
+	})
+
+	env.hello("opus")
+	waitFor(t, env.out.jsonCh, "hello", func(m map[string]any) bool { return m["type"] == "hello" })
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "включи hardrock"})
+	waitFor(t, env.out.jsonCh, "tts stop", func(m map[string]any) bool { return m["type"] == "tts" && m["state"] == "stop" })
+	env.waitTurnIdle(t)
+
+	if calls.Load() != 2 {
+		t.Fatalf("expected exactly 2 LLM attempts (initial + 1 retry), got %d", calls.Load())
+	}
+	for _, m := range env.sess.history {
+		if m.Role == "assistant" {
+			t.Fatalf("hallucinated assistant claim must not be stored in history: %+v", env.sess.history)
+		}
+	}
+	gotTTS := strings.Join(env.tts.textsCopy(), " ")
+	if !strings.Contains(gotTTS, "Не удалось запустить радио") {
+		t.Fatalf("expected honest fallback spoken via TTS, got %q", gotTTS)
+	}
+}
+
+func TestNormalChatAboutRockDoesNotTriggerMediaGuard(t *testing.T) {
+	checkNoLeaks(t)
+
+	prov := &fakeToolProvider{
+		defs: []tools.ToolDef{{Name: "play_radio", Provider: "builtin", SessionOnly: true}},
+		fn: func(_ context.Context, _ tools.CallContext, _ string, _ json.RawMessage) (tools.Result, error) {
+			return tools.Result{Content: "ok"}, nil
+		},
+	}
+	env := newToolTestEnv(t, prov, nil)
+	attachTools(env, prov)
+
+	var calls atomic.Int32
+	env.llm.setWithTools(func(_ context.Context, _ []llm.Message, _ []llm.ToolDef, _ func(string)) (llm.StreamResult, error) {
+		calls.Add(1)
+		return llm.StreamResult{Content: "Хард-рок появился в конце 1960-х."}, nil
+	})
+
+	env.hello("opus")
+	waitFor(t, env.out.jsonCh, "hello", func(m map[string]any) bool { return m["type"] == "hello" })
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "Расскажи про хард рок"})
+	waitFor(t, env.out.jsonCh, "tts stop", func(m map[string]any) bool { return m["type"] == "tts" && m["state"] == "stop" })
+	env.waitTurnIdle(t)
+
+	if calls.Load() != 1 {
+		t.Fatalf("normal rock chat must not trigger retry, got %d LLM calls", calls.Load())
+	}
+}

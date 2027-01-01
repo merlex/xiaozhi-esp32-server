@@ -278,6 +278,7 @@ func (s *Service) handleHello(c *mqttbroker.Client, raw []byte) {
 
 	ctx, cancel := context.WithCancel(s.ctx)
 	e.cancel = cancel
+	deps.Sessions.SetCloser(sid, cancel)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()

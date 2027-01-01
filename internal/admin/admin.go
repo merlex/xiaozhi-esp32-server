@@ -60,6 +60,8 @@ type Backend interface {
 	Devices() any
 	DeviceDetail(deviceID string) (any, bool)
 	Sessions() any
+	DisconnectSession(sid string) bool
+	DisconnectAllSessions() int
 	MaskedConfig() any
 	GetSettings() any
 	ValidateSettings(ctx context.Context, body []byte) (any, int)
@@ -223,6 +225,27 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path != "/admin/api/sessions/disconnect" &&
+		strings.HasPrefix(r.URL.Path, "/admin/api/sessions/") &&
+		strings.HasSuffix(r.URL.Path, "/disconnect") {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		rawID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/api/sessions/"), "/disconnect")
+		id, err := url.PathUnescape(rawID)
+		if err != nil || strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid session id"})
+			return
+		}
+		if !h.backend.DisconnectSession(id) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "session not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+
 	switch r.URL.Path {
 	case "/admin/api/status":
 		if r.Method != http.MethodGet {
@@ -242,6 +265,13 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, h.backend.Sessions())
+	case "/admin/api/sessions/disconnect":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		n := h.backend.DisconnectAllSessions()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "disconnected": n})
 	case "/admin/api/config":
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
