@@ -202,6 +202,57 @@ func (f *fakeBackend) DeviceMCPPreview(_ context.Context, deviceID, reqHost, con
 	}
 	return map[string]any{"ok": true, "transport": "websocket", "bytes": len(body)}, http.StatusOK
 }
+func (f *fakeBackend) OTAActivations() (any, int) {
+	return map[string]any{"enabled": false, "mode": "code", "pending": []any{}, "activated": []any{}}, http.StatusOK
+}
+func (f *fakeBackend) BindOTAActivation(body []byte) (any, int) {
+	return map[string]any{"ok": true, "device_id": "dev1"}, http.StatusOK
+}
+func (f *fakeBackend) RevokeOTAActivation(deviceID string, disconnect bool) (any, int) {
+	return map[string]any{"ok": true}, http.StatusOK
+}
+func (f *fakeBackend) OTAV2Keys() (any, int) {
+	return []map[string]any{{"serial_number": "SN1", "updated_at": 1}}, http.StatusOK
+}
+func (f *fakeBackend) SetOTAV2Key(body []byte) (any, int) {
+	return map[string]any{"ok": true}, http.StatusOK
+}
+func (f *fakeBackend) DeleteOTAV2Key(serial string) (any, int) {
+	return map[string]any{"ok": true}, http.StatusOK
+}
+func (f *fakeBackend) OTAFirmwareList() (any, int) {
+	return []map[string]any{}, http.StatusOK
+}
+func (f *fakeBackend) OTAUploadLimit(kind string) int64 { return 8 * 1024 * 1024 }
+func (f *fakeBackend) UploadOTAFirmware(_ context.Context, contentType string, body io.Reader) (any, int) {
+	_, _ = io.Copy(io.Discard, body)
+	return map[string]any{"id": "fw1", "version": "1.0.0"}, http.StatusCreated
+}
+func (f *fakeBackend) PatchOTAFirmware(id string, body []byte) (any, int) {
+	return map[string]any{"id": id, "status": "active"}, http.StatusOK
+}
+func (f *fakeBackend) DeleteOTAFirmware(id string, force bool) (any, int) {
+	if id == "fw-active" && !force {
+		return map[string]any{"ok": false, "error": "active release requires force=1"}, http.StatusConflict
+	}
+	return map[string]any{"ok": true}, http.StatusOK
+}
+func (f *fakeBackend) OTAAssetsList() (any, int) {
+	return []map[string]any{}, http.StatusOK
+}
+func (f *fakeBackend) UploadOTAAsset(_ context.Context, contentType string, body io.Reader) (any, int) {
+	_, _ = io.Copy(io.Discard, body)
+	return map[string]any{"id": "a1", "format": "lvgl"}, http.StatusCreated
+}
+func (f *fakeBackend) DeleteOTAAsset(id string) (any, int) {
+	return map[string]any{"ok": true}, http.StatusOK
+}
+func (f *fakeBackend) SetDeviceOTATarget(deviceID string, body []byte) (any, int) {
+	return map[string]any{"ok": true}, http.StatusOK
+}
+func (f *fakeBackend) PushDeviceOTAAsset(_ context.Context, deviceID, reqHost string, body []byte) (any, int) {
+	return map[string]any{"ok": true, "transport": "websocket"}, http.StatusOK
+}
 func (f *fakeBackend) Reload() error {
 	f.reloads++
 	return f.reloadErr
@@ -216,6 +267,83 @@ func newAdminServer(t *testing.T, token string) (*httptest.Server, *fakeBackend)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv, b
+}
+
+func TestAdminOTARoutes(t *testing.T) {
+	srv, _ := newAdminServer(t, "secret-token")
+	do := func(method, path, ct string, body io.Reader) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer secret-token")
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	if code, _ := do(http.MethodGet, "/admin/api/ota/activations", "", nil); code != http.StatusOK {
+		t.Fatalf("GET activations = %d", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/ota/activations", "", nil); code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST activations = %d, want 405", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/ota/activations/bind", "application/json", strings.NewReader(`{"code":"123456"}`)); code != http.StatusOK {
+		t.Fatalf("POST bind = %d", code)
+	}
+	if code, _ := do(http.MethodDelete, "/admin/api/ota/activations/dev1?disconnect=1", "", nil); code != http.StatusOK {
+		t.Fatalf("DELETE activation = %d", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/ota/v2-keys", "", nil); code != http.StatusOK {
+		t.Fatalf("GET v2-keys = %d", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/ota/v2-keys", "application/json", strings.NewReader(`{"serial_number":"SN1","key_hex":"`+strings.Repeat("ab", 32)+`"}`)); code != http.StatusOK {
+		t.Fatalf("POST v2-keys = %d", code)
+	}
+	if code, _ := do(http.MethodDelete, "/admin/api/ota/v2-keys/SN1", "", nil); code != http.StatusOK {
+		t.Fatalf("DELETE v2-keys = %d", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/ota/firmware", "", nil); code != http.StatusOK {
+		t.Fatalf("GET firmware = %d", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/ota/firmware", "multipart/form-data; boundary=xyz", strings.NewReader("--xyz--")); code != http.StatusCreated {
+		t.Fatalf("POST firmware = %d", code)
+	}
+	if code, _ := do(http.MethodPatch, "/admin/api/ota/firmware/fw1", "application/json", strings.NewReader(`{"status":"active"}`)); code != http.StatusOK {
+		t.Fatalf("PATCH firmware = %d", code)
+	}
+	if code, _ := do(http.MethodDelete, "/admin/api/ota/firmware/fw-active", "", nil); code != http.StatusConflict {
+		t.Fatalf("DELETE active firmware without force = %d, want 409", code)
+	}
+	if code, _ := do(http.MethodDelete, "/admin/api/ota/firmware/fw-active?force=1", "", nil); code != http.StatusOK {
+		t.Fatalf("DELETE active firmware with force = %d, want 200", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/ota/assets", "", nil); code != http.StatusOK {
+		t.Fatalf("GET assets = %d", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/ota/assets", "multipart/form-data; boundary=xyz", strings.NewReader("--xyz--")); code != http.StatusCreated {
+		t.Fatalf("POST assets = %d", code)
+	}
+	if code, _ := do(http.MethodDelete, "/admin/api/ota/assets/a1", "", nil); code != http.StatusOK {
+		t.Fatalf("DELETE assets = %d", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/devices/dev1/ota/target", "application/json", strings.NewReader(`{"firmware_id":"fw1","force":true}`)); code != http.StatusOK {
+		t.Fatalf("POST ota/target = %d", code)
+	}
+	if code, _ := do(http.MethodPost, "/admin/api/devices/dev1/ota/push-asset", "application/json", strings.NewReader(`{"asset_id":"a1","confirm":true}`)); code != http.StatusOK {
+		t.Fatalf("POST ota/push-asset = %d", code)
+	}
+	if code, _ := do(http.MethodGet, "/admin/api/devices/dev1/ota/push-asset", "", nil); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET ota/push-asset = %d, want 405", code)
+	}
 }
 
 func TestAdminDeviceMCPRoutes(t *testing.T) {

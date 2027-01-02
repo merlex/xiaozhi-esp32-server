@@ -3,7 +3,7 @@ import { t } from './i18n/index.js';
 
 const SECTION_KEYS = [
   'server', 'admin', 'chat', 'audio', 'vad', 'asr', 'llm', 'tts', 'vision',
-  'mqttudp', 'mcp', 'tools', 'media', 'notify', 'glyph_push', 'observability', 'log',
+  'mqttudp', 'mcp', 'tools', 'media', 'notify', 'glyph_push', 'ota', 'observability', 'log',
 ];
 
 function flatten(obj, prefix = '') {

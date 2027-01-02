@@ -16,6 +16,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/mcp"
 	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
 	"github.com/merlex/xiaozhi-esp32-server/internal/observability"
+	"github.com/merlex/xiaozhi-esp32-server/internal/ota"
 	"github.com/merlex/xiaozhi-esp32-server/internal/sessionreg"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tts"
@@ -33,6 +34,7 @@ type Deps struct {
 	Tools    *tools.Registry
 	Vision   *vision.Service
 	Glyphs   *glyphs.Provider
+	OTA      *ota.Manager
 	History  *dialog.Store
 	Devices  *device.Registry
 	Sessions *sessionreg.Registry
@@ -117,7 +119,15 @@ type buildOptions struct {
 	revision       string
 	obs            *observability.Collector
 	visionTokens   *vision.TokenManager
+	otaMgr         *ota.Manager
 	httpAddr       func() string
+}
+
+// WithOTA attaches the persistent process-wide OTA manager to the snapshot.
+func WithOTA(mgr *ota.Manager) BuildOption {
+	return func(o *buildOptions) {
+		o.otaMgr = mgr
+	}
 }
 
 // WithVisionTokens shares a process-wide Vision HMAC key across config reloads.
@@ -203,7 +213,7 @@ func Prepare(cfg *config.Config, logger *slog.Logger, history *dialog.Store, dev
 	visionSvc := vision.NewService(cfg, visionTokens, logger, bo.obs, bo.httpAddr)
 	return &Deps{
 		Cfg: cfg, Revision: bo.revision, ASR: a, LLM: l, TTS: t,
-		MCP: mcpMgr, Tools: reg, Vision: visionSvc, Glyphs: gp,
+		MCP: mcpMgr, Tools: reg, Vision: visionSvc, Glyphs: gp, OTA: bo.otaMgr,
 		History: history, Devices: devices, Sessions: sessions, Metrics: m, Obs: bo.obs, Logger: logger,
 	}, nil
 }

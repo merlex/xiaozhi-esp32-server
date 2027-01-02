@@ -205,6 +205,8 @@ func computeRevision(baseRaw, ovRaw []byte, envLocked map[string]bool, cfg *conf
 			h.Write([]byte(cfg.TTS.OpenAI.APIKey))
 		case "mqttudp.signature_key":
 			h.Write([]byte(cfg.MQTTUDP.SignatureKey))
+		case "ota.activation.hmac_master_key":
+			h.Write([]byte(cfg.OTA.Activation.HMACMasterKey))
 		}
 		h.Write([]byte(";"))
 	}
@@ -393,6 +395,17 @@ func buildProvenance(def, base, eff *config.Config, overlaid, envLocked map[stri
 	add("glyph_push.manifests", "new_sessions", false, false, len(base.GlyphPush.Manifests) == len(def.GlyphPush.Manifests))
 	add("glyph_push.max_glyphs", "new_sessions", false, false, base.GlyphPush.MaxGlyphs == def.GlyphPush.MaxGlyphs)
 	add("glyph_push.max_bitmap_bytes", "new_sessions", false, false, base.GlyphPush.MaxBitmapBytes == def.GlyphPush.MaxBitmapBytes)
+	add("ota.storage_dir", "restart_required", false, false, base.OTA.StorageDir == def.OTA.StorageDir)
+	add("ota.max_firmware_bytes", "immediate_global", false, false, base.OTA.MaxFirmwareBytes == def.OTA.MaxFirmwareBytes)
+	add("ota.max_asset_bytes", "immediate_global", false, false, base.OTA.MaxAssetBytes == def.OTA.MaxAssetBytes)
+	add("ota.max_storage_bytes", "immediate_global", false, false, base.OTA.MaxStorageBytes == def.OTA.MaxStorageBytes)
+	add("ota.activation.enabled", "immediate_global", false, false, base.OTA.Activation.Enabled == def.OTA.Activation.Enabled)
+	add("ota.activation.mode", "immediate_global", false, false, base.OTA.Activation.Mode == def.OTA.Activation.Mode)
+	add("ota.activation.code_ttl", "immediate_global", false, false, base.OTA.Activation.CodeTTL == def.OTA.Activation.CodeTTL)
+	add("ota.activation.max_pending", "immediate_global", false, false, base.OTA.Activation.MaxPending == def.OTA.Activation.MaxPending)
+	add("ota.activation.enforce_transport", "immediate_global", false, false, base.OTA.Activation.EnforceTransport == def.OTA.Activation.EnforceTransport)
+	add("ota.activation.hmac_master_key", "immediate_global", true, eff.OTA.Activation.HMACMasterKey != "", base.OTA.Activation.HMACMasterKey == def.OTA.Activation.HMACMasterKey)
+	add("ota.activation.message_template", "immediate_global", false, false, base.OTA.Activation.MessageTemplate == def.OTA.Activation.MessageTemplate)
 	return p
 }
 

@@ -56,6 +56,11 @@ export async function renderOverview(ctx) {
         <div class="kpi-value" style="font-size:15px">${esc(status.asr_provider)} / ${esc(status.llm_provider)} / ${esc(status.tts_provider)}</div>
         <div class="kpi-sub">MQTT+UDP: ${esc(status.mqttudp_enabled ? t('common.on') : t('common.off'))}</div>
       </div>
+      <div class="kpi-card">
+        <div class="kpi-label">${esc(t('overview.otaKpi'))}</div>
+        <div class="kpi-value" style="font-size:16px">${esc(status.ota_activation_enabled ? (status.ota_activation_mode || 'code') : t('common.off'))}</div>
+        <div class="kpi-sub">${esc(t('overview.otaKpiSub', { pending: status.ota_pending_activations ?? 0, activated: status.ota_activated_devices ?? 0, fw: status.ota_firmware_count ?? 0, assets: status.ota_assets_count ?? 0 }))}</div>
+      </div>
     </div>
 
     <div class="two-col">

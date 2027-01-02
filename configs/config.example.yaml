@@ -3,8 +3,8 @@
 # Secrets and ASR overrides can also be provided via env:
 #   XIAOZHI_SERVER_AUTH_SECRET, XIAOZHI_ASR_API_KEY, XIAOZHI_LLM_API_KEY,
 #   XIAOZHI_VISION_API_KEY, XIAOZHI_TTS_API_KEY, XIAOZHI_TOOLS_SEARCH_API_KEY,
-#   XIAOZHI_TOOLS_SEARCH_FOLDER_ID, XIAOZHI_MQTT_SIGNATURE_KEY, XIAOZHI_ADMIN_TOKEN,
-#   XIAOZHI_ASR_BASE_URL, XIAOZHI_ASR_MODEL, XIAOZHI_ASR_LANGUAGE
+#   XIAOZHI_TOOLS_SEARCH_FOLDER_ID, XIAOZHI_MQTT_SIGNATURE_KEY, XIAOZHI_OTA_HMAC_MASTER_KEY,
+#   XIAOZHI_ADMIN_TOKEN, XIAOZHI_ASR_BASE_URL, XIAOZHI_ASR_MODEL, XIAOZHI_ASR_LANGUAGE
 
 server:
   http_listen: "0.0.0.0:8003"   # OTA + healthz + admin
@@ -231,3 +231,17 @@ glyph_push:                      # dynamic LVGL CBIN v1 glyph push in stt/tts.se
   manifests: []                  # paths to manifest.json on disk (paths are visible to admins in /admin/api/config)
   max_glyphs: 64                 # 1..64 glyphs per message
   max_bitmap_bytes: 65536        # 1..65536 decoded bitmap bytes (reduce to 24-32 KiB for no-PSRAM boards)
+
+ota:                             # OTA firmware/assets hosting and device activation (v1 code / v2 eFuse HMAC)
+  storage_dir: "data/ota"        # persistent storage for catalog, activations, v2_keys, firmware/ and assets/ (restart_required)
+  max_firmware_bytes: 8388608    # 64 KiB .. 32 MiB (default 8 MiB)
+  max_asset_bytes: 8388608       # 64 KiB .. 32 MiB (default 8 MiB)
+  max_storage_bytes: 268435456   # total disk quota for firmware + assets (default 256 MiB)
+  activation:
+    enabled: false               # disabled by default for backward compatibility
+    mode: "code"                 # code | hmac_auto | strict_v2
+    code_ttl: "10m"              # >= 30s
+    max_pending: 256             # max concurrent pending activations
+    enforce_transport: true      # reject unactivated devices on WS (403) and MQTT (CONNACK 5)
+    hmac_master_key: ""          # optional master key for HMAC-SHA256(key, serial_number); or XIAOZHI_OTA_HMAC_MASTER_KEY
+    message_template: ""         # optional activation.message template supporting {code} placeholder

@@ -22,6 +22,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/mqttudp"
 	"github.com/merlex/xiaozhi-esp32-server/internal/notify"
 	"github.com/merlex/xiaozhi-esp32-server/internal/observability"
+	"github.com/merlex/xiaozhi-esp32-server/internal/ota"
 	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
 	"github.com/merlex/xiaozhi-esp32-server/internal/server"
 	"github.com/merlex/xiaozhi-esp32-server/internal/sessionreg"
@@ -49,6 +50,7 @@ type App struct {
 	notifySem       chan struct{}
 	visionTokens    *vision.TokenManager
 	devmediaStore   *devmedia.Store
+	otaMgr          *ota.Manager
 	httpSrv         *server.HTTP
 	wsSrv           *server.WS
 	mqttSvc         *mqttudp.Service
@@ -71,6 +73,7 @@ func buildStartupSnapshot(cfg *config.Config, settingsPath string) map[string]an
 		"observability.dir":            cfg.Observability.Dir,
 		"observability.retention_days": cfg.Observability.RetentionDays,
 		"observability.max_bytes":      cfg.Observability.MaxBytes,
+		"ota.storage_dir":              cfg.OTA.StorageDir,
 	}
 }
 
@@ -105,12 +108,27 @@ func New(configPath string) (*App, error) {
 		devmediaStore: devmedia.NewStore(devmedia.DefaultLimits),
 		loaded:        loaded,
 	}
+	otaMgr, err := ota.NewManager(cfg.OTA.StorageDir, func() config.OTAConfig {
+		if a.prov == nil {
+			return cfg.OTA
+		}
+		if d := a.prov.Get(); d != nil && d.Cfg != nil {
+			return d.Cfg.OTA
+		}
+		return cfg.OTA
+	})
+	if err != nil {
+		obs.Close(context.Background())
+		return nil, err
+	}
+	a.otaMgr = otaMgr
 	deps, err := xruntime.Build(
 		cfg, logger, history, devices, sessions, m,
 		xruntime.WithRevision(loaded.Revision),
 		xruntime.WithObservability(obs),
 		xruntime.WithToolProviders(builtin.NewProvider(cfg)),
 		xruntime.WithVisionTokens(visionTokens),
+		xruntime.WithOTA(otaMgr),
 		xruntime.WithHTTPAddr(a.HTTPAddr),
 	)
 	if err != nil {
@@ -210,6 +228,7 @@ func (a *App) Reload() error {
 		xruntime.WithObservability(a.obs),
 		xruntime.WithToolProviders(builtin.NewProvider(cfg)),
 		xruntime.WithVisionTokens(a.visionTokens),
+		xruntime.WithOTA(a.otaMgr),
 		xruntime.WithHTTPAddr(a.HTTPAddr),
 	)
 	if err != nil {
@@ -252,17 +271,29 @@ func (a *App) Status() map[string]any {
 	snap["known_devices"] = len(a.devices.List())
 	snap["dropped_events"] = a.obs.DroppedEvents()
 	snap["dropped_aggregates"] = a.obs.DroppedAggregates()
+	snap["ota_activation_enabled"] = cfg.OTA.Activation.Enabled
+	snap["ota_activation_mode"] = cfg.OTA.Activation.Mode
+	if a.otaMgr != nil {
+		pending, activated, fwCount, assetCount := a.otaMgr.Counts()
+		snap["ota_pending_activations"] = pending
+		snap["ota_activated_devices"] = activated
+		snap["ota_firmware_count"] = fwCount
+		snap["ota_assets_count"] = assetCount
+	}
 	return snap
 }
 
 type deviceSummary struct {
 	device.Info
-	Online         bool `json:"online"`
-	MQTTConnected  bool `json:"mqtt_connected"`
-	ActiveSessions int  `json:"active_sessions"`
+	Online           bool              `json:"online"`
+	MQTTConnected    bool              `json:"mqtt_connected"`
+	ActiveSessions   int               `json:"active_sessions"`
+	ActivationStatus string            `json:"activation_status,omitempty"`
+	OTATarget        *ota.DeviceTarget `json:"ota_target,omitempty"`
 }
 
 func (a *App) Devices() any {
+	cfg := a.prov.Get().Cfg
 	devs := a.devices.List()
 	sessByDev := map[string]int{}
 	for _, s := range a.sessions.List() {
@@ -281,28 +312,43 @@ func (a *App) Devices() any {
 		seen[norm] = true
 		n := sessByDev[norm]
 		mqttConn := mqttSet[norm]
-		out = append(out, deviceSummary{
+		sum := deviceSummary{
 			Info:           d,
 			Online:         n > 0,
 			MQTTConnected:  mqttConn,
 			ActiveSessions: n,
-		})
+		}
+		if a.otaMgr != nil {
+			sum.ActivationStatus = a.otaMgr.ActivationStatus(d.DeviceID, cfg.Server.Auth)
+			if tgt, ok := a.otaMgr.DeviceTargetFor(d.DeviceID); ok {
+				sum.OTATarget = tgt
+			}
+		}
+		out = append(out, sum)
 	}
 	for ms := range mqttSet {
 		norm := sessionreg.NormalizeDeviceID(ms)
 		if seen[norm] {
 			continue
 		}
-		out = append(out, deviceSummary{
+		sum := deviceSummary{
 			Info:          device.Info{DeviceID: ms},
 			Online:        sessByDev[norm] > 0,
 			MQTTConnected: true,
-		})
+		}
+		if a.otaMgr != nil {
+			sum.ActivationStatus = a.otaMgr.ActivationStatus(ms, cfg.Server.Auth)
+			if tgt, ok := a.otaMgr.DeviceTargetFor(ms); ok {
+				sum.OTATarget = tgt
+			}
+		}
+		out = append(out, sum)
 	}
 	return out
 }
 
 func (a *App) DeviceDetail(deviceID string) (any, bool) {
+	cfg := a.prov.Get().Cfg
 	info, ok := a.devices.Get(deviceID)
 	active := a.sessions.ByDevice(deviceID)
 	mqttConn := a.hasMQTTClient(deviceID)
@@ -312,12 +358,19 @@ func (a *App) DeviceDetail(deviceID string) (any, bool) {
 	if !ok {
 		info = device.Info{DeviceID: deviceID}
 	}
-	return map[string]any{
+	res := map[string]any{
 		"device":          info,
 		"online":          len(active) > 0,
 		"mqtt_connected":  mqttConn,
 		"active_sessions": active,
-	}, true
+	}
+	if a.otaMgr != nil {
+		res["activation_status"] = a.otaMgr.ActivationStatus(deviceID, cfg.Server.Auth)
+		if tgt, ok := a.otaMgr.DeviceTargetFor(deviceID); ok {
+			res["ota_target"] = tgt
+		}
+	}
+	return res, true
 }
 
 func (a *App) Sessions() any { return a.sessions.List() }

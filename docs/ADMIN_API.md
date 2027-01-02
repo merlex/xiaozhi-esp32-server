@@ -31,6 +31,21 @@ Failed auth attempts are rate-limited per client IP (10 failures/minute -> `429 
 | `POST /admin/api/devices/{id}/mcp/call` | Call a device MCP tool (including user-only) with `confirm`/firmware policy and URL validation. |
 | `POST /admin/api/devices/{id}/mcp/snapshot` | Take a screen snapshot via temporary devmedia upload and return JPEG base64. |
 | `POST /admin/api/devices/{id}/mcp/preview` | Send a multipart image file or external URL to `self.screen.preview_image`. |
+| `GET /admin/api/ota/activations` | Activation overview (`enabled`, `mode`, `enforce_transport`, `has_master_key`, `pending`, `activated`; raw `challenge` is omitted). |
+| `POST /admin/api/ota/activations/bind` | Bind a pending device by 6-digit `code` or `device_id`. Requires `v2_verified: true` in `code` mode when a v2 key exists for the serial (`409` otherwise). |
+| `DELETE /admin/api/ota/activations/{device_id}` | Revoke activation / pending record (optional `?disconnect=1`). |
+| `GET /admin/api/ota/v2-keys` | List provisioned v2 eFuse `HMAC_KEY0` serials and timestamps (key values are never returned). |
+| `POST /admin/api/ota/v2-keys` | Add/update a 32-byte (64 hex chars) per-serial eFuse key. |
+| `DELETE /admin/api/ota/v2-keys/{serial}` | Delete a per-serial eFuse key. |
+| `GET /admin/api/ota/firmware` | List uploaded ESP-IDF firmware releases. |
+| `POST /admin/api/ota/firmware` | Streaming multipart upload (`file`, `board_model`, optional `chip_model`, `notes`, optional `version` label checked against `esp_app_desc_t`). Returns `201`. |
+| `PATCH /admin/api/ota/firmware/{id}` | Switch release status (`active` \| `draft`); activating demotes previous active release for the same `(board_model, chip_model)`. |
+| `DELETE /admin/api/ota/firmware/{id}` | Delete release (`409` if `active` or targeted unless `?force=1`). |
+| `GET /admin/api/ota/assets` | List uploaded asset bundles (`lvgl`, `bundlefs`, or `raw`). |
+| `POST /admin/api/ota/assets` | Streaming multipart upload (`file`, `name`, `board_model`, `notes`). Returns `201`. |
+| `DELETE /admin/api/ota/assets/{id}` | Delete asset bundle. |
+| `POST /admin/api/devices/{id}/ota/target` | Assign or clear per-device firmware override (`firmware_id`, `force`, `clear`). Re-assigning resets one-shot `offered_at`. |
+| `POST /admin/api/devices/{id}/ota/push-asset` | Push asset download URL via `self.assets.set_download_url` (optional `reboot: true`). Requires `mcp.device.allow_firmware_tools: true` (`403`) and `confirm: true` (`409`). |
 | `POST /admin/api/reload` | Reload base YAML + overlay + env atomically (serialized with `PATCH /admin/api/settings`). |
 
 ---
@@ -267,9 +282,9 @@ Supported `type` values:
 | `mcp.*` (except `allow_private_endpoints`, `allowed_private_hosts`, `device.allow_firmware_tools`), `tools.*` (except `search.allow_private_endpoints`, `search.allowed_private_hosts`), `media.*` (except `allow_private_streams`) | `new_sessions` | Yes (stdio servers read-only per Q3) |
 | `mcp.allow_private_endpoints`, `mcp.allowed_private_hosts`, `mcp.device.allow_firmware_tools`, `vision.*`, `tools.search.allow_private_endpoints`, `tools.search.allowed_private_hosts`, `media.allow_private_streams` | `new_sessions` | No (base YAML security policy / read-only YAML; reload via YAML) |
 | `asr.*`, `llm.*`, `tts.*`, `audio.*`, `chat.system_prompt`, `chat.barge_in`, `chat.clean_tts_text`, `chat.abort_late_window`, `chat.idle_timeout`, `chat.*_timeout`, `chat.max_history_*`, `vad.*`, `log.format`, `server.ws_protocol_version` | `new_sessions` | No (read-only in v1 per Q1; reload via YAML) |
-| `log.level`, `server.public_http_url`, `notify.*` | `immediate_global` | No (read-only in v1; hot-reloadable via YAML) |
+| `log.level`, `server.public_http_url`, `notify.*`, `ota.*` (except `ota.storage_dir`) | `immediate_global` | No (read-only in v1; hot-reloadable via YAML) |
 | `chat.emotions.enabled`, `chat.wake_word.*`, `glyph_push.*` | `new_sessions` | No (read-only in v1; reload via YAML) |
-| `server.*` (кроме `server.ws_protocol_version` и `server.public_http_url`), `admin.*`, `mqttudp.*`, `chat.history_dir`, `chat.registry_file`, `observability.*` | `restart_required` | No (startup-captured snapshot) |
+| `server.*` (кроме `server.ws_protocol_version` и `server.public_http_url`), `admin.*`, `mqttudp.*`, `chat.history_dir`, `chat.registry_file`, `observability.*`, `ota.storage_dir` | `restart_required` | No (startup-captured snapshot) |
 
 > **Note:** Paths configured in `glyph_push.manifests` are not secrets and are visible to authenticated admins in `GET /admin/api/config`.
 
@@ -393,7 +408,7 @@ Fixed prior to Stage 5 implementation:
 | In-memory device keys per bucket cap | `512` devices (overflow bucketed into `_overflow` + `dropped_aggregates`) |
 | In-memory total resident keys cap | `4096` `(bucket, device)` entries |
 | In-memory tool keys per device-bucket cap | `64` tools (overflow bucketed into `_other`) |
-| Stage / outcome key sets | Fixed enums (`asr`, `llm`, `tts`, `tool`, `vision`, `media`, `config`, `transport`, `other`; `ok`, `error`, `aborted`, `timeout`) |
+| Stage / outcome key sets | Fixed enums (`asr`, `llm`, `tts`, `tool`, `vision`, `media`, `config`, `transport`, `ota`, `other`; `ok`, `error`, `aborted`, `timeout`) |
 | Event message length | Max `256` bytes, no dialogue/audio/tool arguments/secrets |
 
 Load-test acceptance criteria (same environment, `XIAOZHI_LOAD_TEST=1`, 1 and 5 concurrent sessions):

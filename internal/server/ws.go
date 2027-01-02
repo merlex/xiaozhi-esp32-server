@@ -143,6 +143,12 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if deps.OTA != nil && cfg.OTA.Activation.Enabled && cfg.OTA.Activation.EnforceTransport {
+		if !deps.OTA.IsDeviceActivated(deviceID, cfg.Server.Auth) {
+			http.Error(rw, "device not activated", http.StatusForbidden)
+			return
+		}
+	}
 
 	protocolVersion, err := parseWSProtocolVersion(r)
 	if err != nil {

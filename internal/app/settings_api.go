@@ -153,6 +153,7 @@ func (a *App) PatchSettings(_ context.Context, body []byte) (any, int) {
 		xruntime.WithObservability(a.obs),
 		xruntime.WithToolProviders(builtin.NewProvider(mergedCfg)),
 		xruntime.WithVisionTokens(a.visionTokens),
+		xruntime.WithOTA(a.otaMgr),
 		xruntime.WithHTTPAddr(a.HTTPAddr),
 	)
 	if err != nil {

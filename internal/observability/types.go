@@ -22,11 +22,11 @@ type Event struct {
 	EventID    string    `json:"event_id"`
 	TS         time.Time `json:"ts"`
 	Level      string    `json:"level"` // info | warn | error
-	Kind       string    `json:"kind"`  // session_connect | session_disconnect | turn_start | turn_finish | turn_abort | stage_error | tool_call | vision_explain | radio_start | radio_stop | radio_error | config_change | device_command | wake_word
+	Kind       string    `json:"kind"`  // session_connect | session_disconnect | turn_start | turn_finish | turn_abort | stage_error | tool_call | vision_explain | radio_start | radio_stop | radio_error | config_change | device_command | wake_word | ota_check | ota_activate
 	DeviceID   string    `json:"device_id,omitempty"`
 	SessionID  string    `json:"session_id,omitempty"`
 	TurnID     uint64    `json:"turn_id,omitempty"`
-	Stage      string    `json:"stage,omitempty"` // asr | llm | tts | tool | media | config | transport | other
+	Stage      string    `json:"stage,omitempty"` // asr | llm | tts | tool | media | config | transport | ota | other
 	DurationMS float64   `json:"duration_ms,omitempty"`
 	Outcome    string    `json:"outcome,omitempty"`    // ok | error | aborted | timeout
 	ErrorCode  string    `json:"error_code,omitempty"` // short normalized code
@@ -240,7 +240,7 @@ type StatsResponse struct {
 
 func normalizeStage(s string) string {
 	switch s {
-	case "asr", "llm", "tts", "tool", "vision", "media", "config", "transport", "first_audio", "turn_total", "tool_call", "media_stream":
+	case "asr", "llm", "tts", "tool", "vision", "media", "config", "transport", "ota", "first_audio", "turn_total", "tool_call", "media_stream":
 		return s
 	default:
 		if s == "" {

@@ -16,6 +16,9 @@ import (
 	"time"
 )
 
+// ErrNotAuthorized instructs the MQTT broker to reply with CONNACK return code 5 (Not Authorized).
+var ErrNotAuthorized = errors.New("mqtt: not authorized")
+
 // AuthInfo is returned by Authenticate on successful CONNECT.
 type AuthInfo struct {
 	MacSafe  string
@@ -409,7 +412,11 @@ func (s *Server) handleConnect(c *Client, body []byte) bool {
 	}
 	info, err := s.hooks.Authenticate(clientID, username, password, c.conn.RemoteAddr().String())
 	if err != nil {
-		_ = c.sendConnack(4)
+		if errors.Is(err, ErrNotAuthorized) {
+			_ = c.sendConnack(5)
+		} else {
+			_ = c.sendConnack(4)
+		}
 		return false
 	}
 	c.clientID = clientID
