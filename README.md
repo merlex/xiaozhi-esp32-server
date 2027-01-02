@@ -180,7 +180,7 @@ make test         # go test -race ./...
 make lint         # golangci-lint run ./...
 make check        # fmt-check + vet + lint + test + build
 make bench        # benchmarks
-make test-load    # load test (Q9 methodology, ~30 s)
+make test-load    # load test (Q9 methodology, WS + MQTT+UDP, ~60 s)
 ```
 
 Or run the commands directly:
@@ -190,10 +190,10 @@ go build ./...
 go vet ./...
 go test ./... -race
 go test ./... -bench=. -benchmem
-XIAOZHI_LOAD_TEST=1 go test ./tests/load/ -run TestLoad -v -timeout 300s   # ~30 s, Q9 methodology
+XIAOZHI_LOAD_TEST=1 go test ./tests/load/ -run TestLoad -v -timeout 300s   # ~60 s, WS + MQTT+UDP
 ```
 
-Local benchmark results on Apple M2 Max (macOS arm64, mock providers) are in [docs/benchmarks.md](docs/benchmarks.md): idle RSS ≈ 12.9 MB, 5 concurrent sessions ≈ 25–29 MB, 0 errors across 150 turns, p95 end-to-end turn latency ≈ 125 ms (including ~60 ms of mandatory pacing for 2 × 60 ms Opus frames). An upstream Docker baseline has not been recorded on this machine yet (see the status section in `docs/benchmarks.md`).
+Local benchmark results on Apple M2 Max (macOS arm64, mock providers) are in [docs/benchmarks.md](docs/benchmarks.md): idle RSS ≈ 13 MB, 5 concurrent sessions ≈ 29–33 MB, 0 errors across 150 turns, p95 end-to-end turn latency ≈ 122–127 ms (including ~60 ms of mandatory pacing for 2 × 60 ms Opus frames). The load test also measures **WebSocket vs MQTT+UDP** side by side (same pipeline, same mock providers, fresh process per transport): both transports show nearly identical latency and memory on loopback, since the turn is dominated by the shared pipeline and audio pacing. An upstream Docker baseline has not been recorded on this machine yet (see the status section in `docs/benchmarks.md`).
 
 ### CI/CD (GitHub Actions)
 

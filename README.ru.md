@@ -181,7 +181,7 @@ make test         # go test -race ./...
 make lint         # golangci-lint run ./...
 make check        # fmt-check + vet + lint + test + build
 make bench        # бенчмарки
-make test-load    # нагрузочный тест (Q9-методика, ~30 с)
+make test-load    # нагрузочный тест (Q9-методика, WS + MQTT+UDP, ~60 с)
 ```
 
 Или напрямую:
@@ -191,10 +191,10 @@ go build ./...
 go vet ./...
 go test ./... -race
 go test ./... -bench=. -benchmem
-XIAOZHI_LOAD_TEST=1 go test ./tests/load/ -run TestLoad -v -timeout 300s   # ~30 c, Q9-методика
+XIAOZHI_LOAD_TEST=1 go test ./tests/load/ -run TestLoad -v -timeout 300s   # ~60 c, WS + MQTT+UDP
 ```
 
-Итоги локальных замеров на Apple M2 Max (macOS arm64, mock-провайдеры) — в [docs/benchmarks.md](docs/benchmarks.md): idle RSS ≈ 12.9 МБ, 5 одновременных сессий ≈ 25–29 МБ, 0 ошибок на 150 реплик, p95 полного хода ≈ 125 мс (из них ~60 мс — обязательный темп 2 Opus-кадров по 60 мс). Baseline upstream в Docker на этой машине ещё не снят (см. раздел «Статус» в benchmarks).
+Итоги локальных замеров на Apple M2 Max (macOS arm64, mock-провайдеры) — в [docs/benchmarks.md](docs/benchmarks.md): idle RSS ≈ 13 МБ, 5 одновременных сессий ≈ 29–33 МБ, 0 ошибок на 150 реплик, p95 полного хода ≈ 122–127 мс (из них ~60 мс — обязательный темп 2 Opus-кадров по 60 мс). Нагрузочный тест также сравнивает **WebSocket и MQTT+UDP** бок о бок (общий конвейер, одни mock-провайдеры, отдельный процесс на транспорт): на loopback задержка и память у обоих транспортов практически одинаковы, так как ход определяется общим конвейером и темпом отправки аудио. Baseline upstream в Docker на этой машине ещё не снят (см. раздел «Статус» в benchmarks).
 
 ### CI/CD (GitHub Actions)
 
