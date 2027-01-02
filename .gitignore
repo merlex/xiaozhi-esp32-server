@@ -5,6 +5,8 @@ __pycache__/
 .ruff_cache/
 dist/
 build/
+coverage.out
+coverage.html
 *.egg-info/
 .env
 .DS_Store

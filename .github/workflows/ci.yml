@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting (gofmt)
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16
+
+  test:
+    name: Test & Coverage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests with race detector and coverage
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Generate coverage report
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          go tool cover -html=coverage.out -o coverage.html
+          total="$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}')"
+          {
+            echo "<!-- xiaozhi-go-coverage -->"
+            echo "### Test Coverage: **${total}**"
+            echo ""
+            echo "<details><summary>Per-package coverage</summary>"
+            echo ""
+            echo "| Package | Coverage | Statements |"
+            echo "| --- | ---: | ---: |"
+            awk -v mod="github.com/merlex/xiaozhi-esp32-server/" '
+              NR == 1 { next }
+              {
+                pkg = $1
+                sub(/:.*/, "", pkg)
+                if (index(pkg, mod) == 1) {
+                  pkg = substr(pkg, length(mod) + 1)
+                }
+                if (sub(/\/[^\/]+$/, "", pkg) == 0) {
+                  pkg = "."
+                }
+                total[pkg] += $2
+                if ($3 > 0) {
+                  covered[pkg] += $2
+                }
+              }
+              END {
+                for (p in total) {
+                  pct = (total[p] > 0) ? (100.0 * covered[p] / total[p]) : 0.0
+                  printf "%s\t%.1f%%\t%d / %d\n", p, pct, covered[p], total[p]
+                }
+              }
+            ' coverage.out | sort | awk -F'\t' '{ printf "| `%s` | %s | %s |\n", $1, $2, $3 }'
+            echo ""
+            echo "</details>"
+            echo ""
+            echo "Artifacts (\`coverage.out\` and \`coverage.html\`) are attached to the [workflow run](${RUN_URL})."
+          } > coverage-summary.md
+          cat coverage-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: |
+            coverage.out
+            coverage.html
+            coverage-summary.md
+          retention-days: 30
+
+      - name: Post coverage comment on PR
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- xiaozhi-go-coverage -->';
+            const body = fs.readFileSync('coverage-summary.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+
+  build:
+    name: Build (Go & Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify pure-Go cross-platform builds
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/xiaozhi-go-linux-amd64 ./cmd/xiaozhi-go
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/xiaozhi-go-linux-arm64 ./cmd/xiaozhi-go
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o dist/xiaozhi-go-linux-armv7 ./cmd/xiaozhi-go
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build multi-arch Docker image (no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

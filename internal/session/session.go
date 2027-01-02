@@ -543,7 +543,7 @@ func (s *Session) handleHello(data []byte) {
 		s.closing = true
 		return
 	}
-	version := protocol.WSHelloVersion
+	var version int
 	if s.opts.Hello.Transport == "udp" {
 		version = protocol.MQTTHelloVersion
 	} else {

@@ -193,6 +193,11 @@ XIAOZHI_LOAD_TEST=1 go test ./tests/load/ -run TestLoad -v -timeout 300s   # ~30
 
 Local benchmark results on Apple M2 Max (macOS arm64, mock providers) are in [docs/benchmarks.md](docs/benchmarks.md): idle RSS ≈ 12.9 MB, 5 concurrent sessions ≈ 25–29 MB, 0 errors across 150 turns, p95 end-to-end turn latency ≈ 125 ms (including ~60 ms of mandatory pacing for 2 × 60 ms Opus frames). An upstream Docker baseline has not been recorded on this machine yet (see the status section in `docs/benchmarks.md`).
 
+### CI/CD (GitHub Actions)
+
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — runs on pushes to `main`, pull requests, and manual dispatch: checks `gofmt`, `go vet`, `golangci-lint` v2, runs `go test -race` with atomic coverage (publishes Job Summary, `coverage.out`/`coverage.html` artifacts, and a sticky PR comment for non-fork PRs), and verifies pure-Go builds (`linux/amd64`, `linux/arm64`, `linux/armv7`) plus a multi-arch Docker Buildx build (no push).
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) — runs on `v*` tags (and `workflow_dispatch`): verifies formatting, lint, and tests, then publishes `linux/amd64`, `linux/arm64`, and `linux/armv7` tarballs with `checksums.txt` to GitHub Releases and pushes a multi-arch Docker image (`linux/amd64`, `linux/arm64`, `linux/arm/v7`) to `ghcr.io/merlex/xiaozhi-esp32-server`. Manual runs upload binary artifacts and only push the Docker image when `push_image` is enabled.
+
 ## Documentation
 
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — OTA, WebSocket, MQTT+UDP, authentication, turn/abort states, audio formats.

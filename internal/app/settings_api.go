@@ -29,7 +29,7 @@ func sameOriginURL(a, b string) bool {
 	if sa != sb || (sa != "http" && sa != "https") {
 		return false
 	}
-	if strings.ToLower(ua.Hostname()) != strings.ToLower(ub.Hostname()) {
+	if !strings.EqualFold(ua.Hostname(), ub.Hostname()) {
 		return false
 	}
 	normPort := func(scheme, port string) string {
@@ -240,7 +240,7 @@ func (a *App) TestSetting(ctx context.Context, body []byte) (any, int) {
 		switch keyAction {
 		case "keep":
 			if stored.APIKey != "" {
-				sameProv := strings.ToLower(strings.TrimSpace(sc.Provider)) == strings.ToLower(strings.TrimSpace(stored.Provider))
+				sameProv := strings.EqualFold(strings.TrimSpace(sc.Provider), strings.TrimSpace(stored.Provider))
 				sameOrig := sameOriginURL(effectiveSearchEndpoint(stored), effectiveSearchEndpoint(sc))
 				if !sameProv || !sameOrig {
 					return map[string]any{

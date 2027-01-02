@@ -84,7 +84,7 @@ func ProbeHTTP(ctx context.Context, rawURL string, headers map[string]string, po
 	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cli := NewHTTPClientWithPolicy(u, headers, timeout, policy)
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 	if err := cli.Initialize(pctx); err != nil {
 		return ProbeResult{OK: false, LatencyMS: float64(time.Since(start).Microseconds()) / 1000, Error: sanitizeProbeErr(err, headers)}
 	}

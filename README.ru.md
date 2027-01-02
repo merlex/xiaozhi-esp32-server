@@ -194,6 +194,11 @@ XIAOZHI_LOAD_TEST=1 go test ./tests/load/ -run TestLoad -v -timeout 300s   # ~30
 
 Итоги локальных замеров на Apple M2 Max (macOS arm64, mock-провайдеры) — в [docs/benchmarks.md](docs/benchmarks.md): idle RSS ≈ 12.9 МБ, 5 одновременных сессий ≈ 25–29 МБ, 0 ошибок на 150 реплик, p95 полного хода ≈ 125 мс (из них ~60 мс — обязательный темп 2 Opus-кадров по 60 мс). Baseline upstream в Docker на этой машине ещё не снят (см. раздел «Статус» в benchmarks).
 
+### CI/CD (GitHub Actions)
+
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — запускается на push в `main`, pull request и вручную: проверяет `gofmt`, `go vet`, `golangci-lint` v2, прогоняет `go test -race` с atomic-покрытием (публикует Job Summary, артефакты `coverage.out`/`coverage.html` и обновляемый комментарий в PR для не-fork веток), а также проверяет pure-Go сборку (`linux/amd64`, `linux/arm64`, `linux/armv7`) и multi-arch Docker Buildx сборку без публикации.
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) — запускается по тегам `v*` и вручную (`workflow_dispatch`): проверяет форматирование, линтеры и тесты, затем публикует архивы `linux/amd64`, `linux/arm64`, `linux/armv7` с `checksums.txt` в GitHub Releases и пушит multi-arch Docker-образ (`linux/amd64`, `linux/arm64`, `linux/arm/v7`) в `ghcr.io/merlex/xiaozhi-esp32-server`. При ручном запуске бинарники загружаются как артефакт, а Docker-образ пушится только при включённом `push_image`.
+
 ## Документация
 
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — OTA, WebSocket, MQTT+UDP, авторизация, состояния реплик/abort, форматы аудио.
