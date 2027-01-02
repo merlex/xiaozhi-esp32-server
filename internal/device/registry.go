@@ -20,9 +20,18 @@ type AudioMeta struct {
 
 // CapabilitiesMeta stores observed device feature flags.
 type CapabilitiesMeta struct {
-	AEC      bool `json:"aec"`
-	MCP      bool `json:"mcp"`
-	UDPProbe bool `json:"udp_probe"`
+	AEC       bool `json:"aec"`
+	MCP       bool `json:"mcp"`
+	UDPProbe  bool `json:"udp_probe"`
+	GlyphPush bool `json:"glyph_push,omitempty"`
+}
+
+// TextFontMeta stores the device's built-in font parameters reported in hello.text_font.
+type TextFontMeta struct {
+	Bundle  string `json:"bundle"`
+	Charset string `json:"charset"`
+	Size    int    `json:"size"`
+	BPP     int    `json:"bpp"`
 }
 
 // Info describes a known device.
@@ -41,6 +50,7 @@ type Info struct {
 	LastRevision      string            `json:"last_revision,omitempty"`
 	AudioParams       *AudioMeta        `json:"audio_params,omitempty"`
 	Capabilities      *CapabilitiesMeta `json:"capabilities,omitempty"`
+	TextFont          *TextFontMeta     `json:"text_font,omitempty"`
 	HelloUpdatedAt    int64             `json:"hello_updated_at,omitempty"`
 }
 
@@ -203,13 +213,51 @@ func (r *Registry) flushAsync(done chan struct{}) {
 	}
 }
 
-func (r *Registry) ensureLocked(deviceID string) *Info {
-	info, ok := r.data[deviceID]
-	if !ok {
-		info = &Info{DeviceID: deviceID}
-		r.data[deviceID] = info
+func normalizeDeviceID(id string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(id), ":", "_"))
+}
+
+func (r *Registry) lookupKeyLocked(deviceID string) (string, *Info, bool) {
+	if v, ok := r.data[deviceID]; ok && v != nil {
+		return deviceID, v, true
 	}
+	norm := normalizeDeviceID(deviceID)
+	for k, v := range r.data {
+		if v != nil && normalizeDeviceID(k) == norm {
+			return k, v, true
+		}
+	}
+	return deviceID, nil, false
+}
+
+func (r *Registry) ensureLocked(deviceID string) *Info {
+	if _, info, ok := r.lookupKeyLocked(deviceID); ok {
+		return info
+	}
+	info := &Info{DeviceID: deviceID}
+	r.data[deviceID] = info
 	return info
+}
+
+// ObserveMQTTOnline records an idle MQTT P2P subscription without incrementing Sessions.
+func (r *Registry) ObserveMQTTOnline(deviceID, addr string) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return
+	}
+	now := time.Now().UnixMilli()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info := r.ensureLocked(deviceID)
+	info.LastSeen = now
+	if a := strings.TrimSpace(addr); a != "" {
+		info.LastAddr = a
+	}
+	if info.LastTransport == "" {
+		info.LastTransport = "mqtt"
+	}
+	r.dirty = true
+	r.scheduleFlushLocked(false)
 }
 
 // ObserveOTA records metadata actually supplied in an OTA request without
@@ -279,6 +327,9 @@ type HelloPatch struct {
 	AEC               *bool
 	MCP               *bool
 	UDPProbe          *bool
+	GlyphPush         *bool
+	TextFont          *TextFontMeta
+	ClearTextFont     bool
 }
 
 // ObserveHello records normalized audio params and capability flags from a hello handshake.
@@ -333,7 +384,7 @@ func (r *Registry) ObserveHelloPatch(deviceID string, patch HelloPatch) {
 			updatedMeta = true
 		}
 	}
-	if patch.AEC != nil || patch.MCP != nil || patch.UDPProbe != nil {
+	if patch.AEC != nil || patch.MCP != nil || patch.UDPProbe != nil || patch.GlyphPush != nil {
 		if info.Capabilities == nil {
 			info.Capabilities = &CapabilitiesMeta{}
 		}
@@ -349,6 +400,18 @@ func (r *Registry) ObserveHelloPatch(deviceID string, patch HelloPatch) {
 			info.Capabilities.UDPProbe = *patch.UDPProbe
 			updatedMeta = true
 		}
+		if patch.GlyphPush != nil {
+			info.Capabilities.GlyphPush = *patch.GlyphPush
+			updatedMeta = true
+		}
+	}
+	if patch.ClearTextFont {
+		info.TextFont = nil
+		updatedMeta = true
+	} else if patch.TextFont != nil {
+		tf := *patch.TextFont
+		info.TextFont = &tf
+		updatedMeta = true
 	}
 	if updatedMeta {
 		info.HelloUpdatedAt = now
@@ -368,7 +431,10 @@ func (r *Registry) UpdateActivity(deviceID string) {
 	defer r.mu.Unlock()
 	info, ok := r.data[deviceID]
 	if !ok {
-		return
+		_, info, ok = r.lookupKeyLocked(deviceID)
+		if !ok {
+			return
+		}
 	}
 	info.LastSeen = now.UnixMilli()
 	r.dirty = true
@@ -417,14 +483,18 @@ func cloneInfo(v *Info) Info {
 		c := *v.Capabilities
 		cp.Capabilities = &c
 	}
+	if v.TextFont != nil {
+		tf := *v.TextFont
+		cp.TextFont = &tf
+	}
 	return cp
 }
 
-// Get returns a copy of the device info for deviceID.
+// Get returns a copy of the device info for deviceID (normalizing ":" and "_").
 func (r *Registry) Get(deviceID string) (Info, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	v, ok := r.data[deviceID]
+	_, v, ok := r.lookupKeyLocked(deviceID)
 	if !ok || v == nil {
 		return Info{}, false
 	}

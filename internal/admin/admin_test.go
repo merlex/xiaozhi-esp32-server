@@ -23,6 +23,10 @@ type fakeBackend struct {
 	mu              sync.Mutex
 	lastPatch       string
 	lastTest        string
+	lastCmdID       string
+	lastCmdAction   string
+	lastCmdHost     string
+	lastCmdBody     string
 	disconnectedID  string
 	disconnectedAll int
 }
@@ -38,6 +42,15 @@ func (f *fakeBackend) DeviceDetail(id string) (any, bool) {
 		return map[string]any{"device": map[string]any{"device_id": "dev1"}, "online": true}, true
 	}
 	return nil, false
+}
+func (f *fakeBackend) SendDeviceCommand(_ context.Context, deviceID, action, reqHost string, body []byte) (any, int) {
+	f.mu.Lock()
+	f.lastCmdID = deviceID
+	f.lastCmdAction = action
+	f.lastCmdHost = reqHost
+	f.lastCmdBody = string(body)
+	f.mu.Unlock()
+	return map[string]any{"ok": true, "delivered": true, "transport": "websocket"}, http.StatusOK
 }
 func (f *fakeBackend) Sessions() any { return []map[string]any{{"session_id": "s1"}} }
 func (f *fakeBackend) DisconnectSession(sid string) bool {
@@ -481,4 +494,41 @@ func TestHistoryQueryLimitsAndConcurrency(t *testing.T) {
 	}
 	close(b.queryBlock)
 	wg.Wait()
+}
+
+func TestDeviceCommandRoutes(t *testing.T) {
+	srv, b := newAdminServer(t, "secret-token")
+	doReq := func(method, path, body string) int {
+		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer secret-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	for _, action := range []string{"notify", "alert", "system", "custom", "emotion"} {
+		if code := doReq(http.MethodPost, "/admin/api/devices/AA%3ABB/"+action, `{"x":1}`); code != http.StatusOK {
+			t.Fatalf("POST %s = %d, want 200", action, code)
+		}
+		b.mu.Lock()
+		gotID, gotAction, gotHost := b.lastCmdID, b.lastCmdAction, b.lastCmdHost
+		b.mu.Unlock()
+		if gotID != "AA:BB" || gotAction != action || gotHost == "" {
+			t.Fatalf("action=%s got=(%q,%q,%q)", action, gotID, gotAction, gotHost)
+		}
+		if code := doReq(http.MethodGet, "/admin/api/devices/AA%3ABB/"+action, ""); code != http.StatusMethodNotAllowed {
+			t.Fatalf("GET %s = %d, want 405", action, code)
+		}
+	}
+	if code := doReq(http.MethodPost, "/admin/api/devices/AA%3ABB/unknown", `{}`); code != http.StatusNotFound {
+		t.Fatalf("unknown action = %d, want 404", code)
+	}
+	big := `{"payload":{"a":"` + strings.Repeat("x", maxTestBodyBytes+10) + `"}}`
+	if code := doReq(http.MethodPost, "/admin/api/devices/AA%3ABB/custom", big); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body = %d, want 413", code)
+	}
 }

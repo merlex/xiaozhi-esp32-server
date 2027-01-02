@@ -40,7 +40,7 @@ func CleanForTTS(text string) string {
 	if strings.TrimSpace(text) == "" {
 		return ""
 	}
-	s := text
+	s := StripEmotionTags(text)
 	s = mdImageRe.ReplaceAllString(s, "$1")
 	s = mdLinkRe.ReplaceAllString(s, "$1")
 	s = mdHeadingRe.ReplaceAllString(s, "")

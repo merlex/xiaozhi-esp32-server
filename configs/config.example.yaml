@@ -10,6 +10,7 @@ server:
   http_listen: "0.0.0.0:8003"   # OTA + healthz + admin
   ws_listen: "0.0.0.0:8000"     # WebSocket /xiaozhi/v1/
   public_ws_url: ""              # optional: ws://host:8000/xiaozhi/v1/
+  public_http_url: ""            # optional: http://host:8003 (used for temporary /xiaozhi/notify/<token>.ogg URLs)
   ws_protocol_version: 1         # WebSocket binary protocol advertised in OTA: 1 | 2 | 3 (server accepts all three)
   timezone_offset: 8             # hours; OTA returns timezone_offset * 60 minutes
   auth:                          # WebSocket auth (upstream HMAC token, not JWT)
@@ -31,6 +32,13 @@ chat:
   system_prompt: "You are a friendly voice assistant. Reply briefly (1-2 sentences) in the user's language using plain speakable text only: no emojis, markdown, lists, asterisks, or action/emotion notes in parentheses. Never say you are a text model. If the question is unclear, ask a short clarifying question. For current weather, news, or online radio, always call the matching tool instead of saying you have no internet access: builtin__weather, builtin__news, builtin__play_radio, builtin__stop_media. Use the tool result in your reply and briefly report tool errors."
   barge_in: "asr"                # asr (default) | vad (asr + early VAD interrupt in realtime with device/server AEC) | none
   abort_late_window: "500ms"     # ignore late abort only within this window after barge-in (while thinking)
+  emotions:
+    enabled: false               # emit {"type":"llm","emotion":"...","text":"..."} from [emotion:<name>] or emoji (adds instruction to system prompt)
+  wake_word:
+    mode: "llm"                  # llm (default, backward compatible) | reply (TTS without LLM/history) | ignore
+    phrases: []                  # optional filter; empty applies mode to all listen.state:"detect" messages
+    reply_text: ""               # required when mode is "reply"
+    emotion: ""                  # optional canonical emotion sent on wake reply/ignore
   clean_tts_text: true           # strip emoji, markdown and stage directions before TTS and in assistant history; false = pass text as is
   idle_timeout: "120s"           # close idle sessions after this period (0 = disabled)
   asr_timeout: "30s"
@@ -188,3 +196,17 @@ observability:                   # bounded diagnostic event journal & hourly UTC
   max_bytes: 104857600           # 100 MiB total cap (oldest segments pruned first)
   flush_interval: "5s"           # aggregate flush interval to disk
   queue_size: 2048               # non-blocking in-memory event queue capacity
+
+notify:                          # async voice notifications (POST /admin/api/devices/{id}/notify with text -> TTS -> Ogg Opus)
+  enabled: true
+  ttl: "120s"                    # temporary URL lifetime
+  max_clips: 16                  # max clips kept in memory
+  max_bytes: 8388608             # 8 MiB total in-memory cache cap
+  max_clip_bytes: 2097152        # 2 MiB max single Ogg Opus clip
+  sample_rate: 16000             # 16000 | 24000
+
+glyph_push:                      # dynamic LVGL CBIN v1 glyph push in stt/tts.sentence_start
+  enabled: false
+  manifests: []                  # paths to manifest.json on disk (paths are visible to admins in /admin/api/config)
+  max_glyphs: 64                 # 1..64 glyphs per message
+  max_bitmap_bytes: 65536        # 1..65536 decoded bitmap bytes (reduce to 24-32 KiB for no-PSRAM boards)

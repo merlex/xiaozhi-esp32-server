@@ -59,6 +59,8 @@ func (s *Service) Start(ctx context.Context) error {
 	cfg := s.prov.Get().Cfg.MQTTUDP
 	broker, err := mqttbroker.Listen(cfg.MQTTListen, publishTopic, mqttbroker.Hooks{
 		Authenticate: s.authenticate,
+		OnConnect:    s.onConnect,
+		OnSubscribe:  s.onSubscribe,
 		OnPublish:    s.onPublish,
 		OnDisconnect: s.onDisconnect,
 	})
@@ -141,6 +143,76 @@ func (s *Service) authenticate(clientID, username, password, remoteAddr string) 
 	}
 	macSafe := parts[1]
 	return mqttbroker.AuthInfo{MacSafe: macSafe, DeviceID: macSafe}, nil
+}
+
+func (s *Service) onConnect(c *mqttbroker.Client) {
+	s.logger.Info("mqtt client connected", "client_id", c.ClientID(), "device_id", c.DeviceID(), "remote", c.RemoteAddr())
+	if deps := s.prov.Get(); deps != nil && deps.Devices != nil {
+		deps.Devices.ObserveMQTTOnline(c.DeviceID(), c.RemoteAddr())
+	}
+}
+
+func (s *Service) onSubscribe(c *mqttbroker.Client, topic string) {
+	if topic != "devices/p2p/"+c.MacSafe() {
+		return
+	}
+	if deps := s.prov.Get(); deps != nil && deps.Devices != nil {
+		deps.Devices.ObserveMQTTOnline(c.DeviceID(), c.RemoteAddr())
+	}
+}
+
+// HasSubscribedClient reports whether macSafe has at least one MQTT client subscribed to its P2P topic.
+func (s *Service) HasSubscribedClient(macSafe string) bool {
+	return s.pickSubscribedClient(macSafe) != nil
+}
+
+// ConnectedMacSafes returns the set of mac_safe device IDs with active P2P MQTT subscriptions.
+func (s *Service) ConnectedMacSafes() map[string]bool {
+	if s == nil || s.broker == nil {
+		return nil
+	}
+	return s.broker.ConnectedMacSafes()
+}
+
+func (s *Service) pickSubscribedClient(macSafe string) *mqttbroker.Client {
+	if s == nil || s.broker == nil {
+		return nil
+	}
+	macSafe = strings.ReplaceAll(strings.TrimSpace(macSafe), ":", "_")
+	if macSafe == "" {
+		return nil
+	}
+	clients := s.broker.ClientsByMacSafe(macSafe)
+	var chosen *mqttbroker.Client
+	chosenActive := false
+	for _, c := range clients {
+		if !c.IsSubscribed("devices/p2p/" + c.MacSafe()) {
+			continue
+		}
+		s.mu.Lock()
+		e := s.byClient[c.ClientID()]
+		active := e != nil && e.client == c
+		s.mu.Unlock()
+		if chosen == nil || (active && !chosenActive) || (active == chosenActive && c.SubSeq() > chosen.SubSeq()) {
+			chosen = c
+			chosenActive = active
+		}
+	}
+	return chosen
+}
+
+// PublishToDevice publishes payload once to the chosen subscribed MQTT client for macSafe.
+// It prefers the owner of an active UDP session, otherwise the most recently subscribed client.
+func (s *Service) PublishToDevice(macSafe string, payload []byte) (bool, error) {
+	c := s.pickSubscribedClient(macSafe)
+	if c == nil {
+		return false, nil
+	}
+	topic := "devices/p2p/" + c.MacSafe()
+	if err := c.Publish(topic, payload); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Service) onDisconnect(c *mqttbroker.Client) {
@@ -257,6 +329,7 @@ func (s *Service) handleHello(c *mqttbroker.Client, raw []byte) {
 		LLM:      deps.LLM,
 		TTS:      deps.TTS,
 		Tools:    deps.Tools,
+		Glyphs:   deps.Glyphs,
 		History:  deps.History,
 		Devices:  deps.Devices,
 		Registry: deps.Sessions,

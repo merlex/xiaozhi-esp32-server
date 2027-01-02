@@ -449,6 +449,51 @@ func (c *Collector) RecordToolCall(deviceID, sessionID string, turnID uint64, to
 	})
 }
 
+// RecordDeviceCommand logs an admin push command audit event without storing
+// notification text, alert messages, or custom.payload bodies.
+func (c *Collector) RecordDeviceCommand(deviceID, cmdType, transport, outcome, errCode string) {
+	if c == nil || !c.enabled {
+		return
+	}
+	out := normalizeOutcome(outcome)
+	level := "info"
+	if out != "ok" {
+		level = "warn"
+	}
+	msg := "device command " + clampString(cmdType, 32)
+	if transport != "" {
+		msg += " via " + clampString(transport, 16)
+	}
+	c.Emit(Event{
+		TS:        c.nowFn(),
+		Level:     level,
+		Kind:      "device_command",
+		DeviceID:  deviceID,
+		Stage:     "transport",
+		Outcome:   out,
+		ErrorCode: errCode,
+		Message:   msg,
+	})
+}
+
+// RecordWakeWord logs a handled wake-word detection event without storing arbitrary text.
+func (c *Collector) RecordWakeWord(deviceID, sessionID, mode, outcome string) {
+	if c == nil || !c.enabled {
+		return
+	}
+	out := normalizeOutcome(outcome)
+	c.Emit(Event{
+		TS:        c.nowFn(),
+		Level:     "info",
+		Kind:      "wake_word",
+		DeviceID:  deviceID,
+		SessionID: sessionID,
+		Stage:     "transport",
+		Outcome:   out,
+		Message:   "wake word handled: " + clampString(mode, 16),
+	})
+}
+
 // RecordRadio records online radio playback lifecycle and duration.
 func (c *Collector) RecordRadio(deviceID, sessionID string, turnID uint64, kind string, dur time.Duration, isErr bool, errCode string) {
 	if c == nil || !c.enabled {

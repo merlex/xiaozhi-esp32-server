@@ -72,7 +72,8 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 ```json
 {"type":"hello","version":1,"transport":"websocket",
  "audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":60},
- "features":{"aec":false,"mcp":true}}
+ "features":{"aec":false,"mcp":true,"glyph_push":true},
+ "text_font":{"bundle":"noto-v1","charset":"common","size":20,"bpp":4}}
 ```
 
 Сервер → устройство:
@@ -88,9 +89,14 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 
 ### Сообщения сервер → устройство
 
-- `{"type":"stt","text":"...","session_id":"..."}`
+- `{"type":"stt","text":"...","session_id":"...","glyph_push":{...}}` (`glyph_push` добавляется только при `glyph_push.enabled: true`, `features.glyph_push: true` и наличии недостающих глифов в подходящем CBIN v1 профиле)
 - `{"type":"tts","state":"start","session_id":"..."}`
-- `{"type":"tts","state":"start|sentence_start|stop","session_id":"...","text":"..."}` (сообщение `tts start` отправляется сразу после `stt`, до первого `sentence_start`; прошивка принимает аудио-кадры только после него)
+- `{"type":"tts","state":"start|sentence_start|stop","session_id":"...","text":"...","glyph_push":{...}}` (сообщение `tts start` отправляется сразу после `stt`, до первого `sentence_start`; прошивка принимает аудио-кадры только после него)
+- `{"type":"llm","emotion":"<name>","text":"<emoji>","session_id":"..."}` — одна из 21 канонической эмоции `noto_emoji.h`. При `chat.emotions.enabled: true` (дефолт `false`) добавляется системная инструкция для `[emotion:<name>]`, при старте хода шлётся `"thinking"` (в `startConfirmResume` — рядом с `tts start`), неизвестный тег заменяется на `"neutral"`, отсутствие тега сохраняет предыдущую эмоцию. Теги `[emotion:...]` всегда вырезаются перед TTS и историей, даже при `chat.clean_tts_text: false`.
+- `{"type":"alert","status":"...","message":"...","emotion":"..."}` — всплывающее предупреждение со звуком (все 3 строковых поля обязательны).
+- `{"type":"system","command":"reboot"}` — системная команда (поддерживается только `"reboot"`).
+- `{"type":"custom","payload":{...}}` — произвольный JSON-объект (до 16 КиБ).
+- `{"type":"notify","audio_url":"...","subtitles":[{"start_ms":0,"text":"..."}]}` — асинхронное голосовое уведомление для устройства в `Idle` (включая idle MQTT без UDP-сессии и idle WS). При синтезе из текста сервер кодирует mono Ogg Opus (RFC 3533/7845, `OpusHead` + `OpusTags` с `granule=0`, `PreSkip=312`, CRC-32) и раздаёт по временному URL `GET|HEAD /xiaozhi/notify/<64 hex>.ogg` (`Content-Type: audio/ogg`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`).
 - `{"type":"pong","timestamp":"YYYY-MM-DD HH:MM:SS"}`
 - `{"type":"error","message":"..."}`
 - бинарные фреймы: `opus` — пакеты SILK WB 16 кГц или SWB CELT 24 кГц с длительностью `audio.frame_duration_ms` (20/40/60 мс; для 24 кГц 40/60 мс используется RFC 6716 Code 2/Code 3), `pcm` — s16le с согласованными частотой и длительностью кадра. Темп отправки соответствует `frame_duration` (первые 2 кадра — немедленный бурст). В WS v2 в каждом исходящем кадре передаётся строго монотонный ненулевой `timestamp` (мс); в MQTT+UDP — в заголовке UDP-пакета.
@@ -100,8 +106,8 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 ### Сообщения устройство → сервер
 
 - `{"type":"listen","state":"start|stop|detect","mode":"auto|manual|realtime","text":"..."}`
-  - `start` — сброс аудиосостояний и буферов; `stop` — завершить накопленную реплику (manual/VAD); `detect` — сброс + если есть `text`, запустить реплику с этим текстом.
-- `{"type":"abort"}` — прерывание (см. §3).
+  - `start` — сброс аудиосостояний и буферов; `stop` — завершить накопленную реплику (manual/VAD); `detect` — сброс + обработка по `chat.wake_word.mode`: `"llm"` (дефолт, обратная совместимость — текст передаётся в LLM), `"reply"` (озвучка `reply_text` через TTS без вызова LLM и без записи в историю) или `"ignore"` (сброс аудио/VAD и опциональная эмоция). При непустом `chat.wake_word.phrases` режим применяется только к совпавшим фразам.
+- `{"type":"abort","reason":"..."}` — прерывание (см. §3). При `reason: "wake_word_detected"` сервер немедленно отменяет активный ход в обход `lateAbortUntil`, сбрасывает аудио/VAD (`asrEpoch++`) и фиксирует причину `"wake_word_detected"`; без `reason` сохраняется гибридный контракт `Q15=B`.
 - `{"type":"ping"}` → `pong`.
 - `{"type":"mcp","session_id":"...","payload":{"jsonrpc":"2.0","id":1,"method":"initialize|tools/list|tools/call","params":{...}}}` — JSON-RPC 2.0 запросы MCP устройства (если устройство передало `features.mcp: true` и включены `mcp.enabled` и `mcp.device.enabled`; `tools/list` передаёт `{"withUserTools":false}`). Ответ устройства — `{"type":"mcp","payload":{"jsonrpc":"2.0","id":1,"result":{...}}}`.
 - `{"type":"goodbye"}` — закрыть сессию.
@@ -140,7 +146,7 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 
 - Брокер встроен в процесс (`mqttudp.mqtt_listen`). Поддерживается MQTT 3.1.1 (level 4) / 3.1 (level 3), QoS 0/1; QoS 2 и level 5 закрывают соединение.
 - CONNECT: `client_id` = `GID_<model>@@@<mac_safe>@@@<uuid>` (3 непустые части через `@@@`), `username` = base64(JSON-объект). Если `mqttudp.signature_key` непуст — `password` обязан совпадать с `base64(HMAC-SHA256(key, client_id + "|" + username))`; иначе legacy-режим (пароль не проверяется, предупреждение в лог на старте).
-- ACL: публикация разрешена только в `device-server`; подписка — только на `devices/p2p/<mac_safe>` из `client_id`. Нарушение — закрытие соединения.
+- ACL: публикация разрешена только в `device-server`; подписка — только на `devices/p2p/<mac_safe>` из `client_id`. Нарушение — закрытие соединения. Прошивка `xiaozhi-esp32` не отправляет явный пакет `SUBSCRIBE`, поэтому брокер неявно маршрутизирует `devices/p2p/<mac_safe>` для каждого аутентифицированного `CONNECT`-подключения (явный `SUBSCRIBE`/`UNSUBSCRIBE` также поддерживается).
 - Устройство публикует JSON-сообщения в `device-server` (те же `hello`/`listen`/`abort`/`goodbye`); сервер публикует JSON в `devices/p2p/<mac_safe>`.
 
 ### Hello (MQTT)

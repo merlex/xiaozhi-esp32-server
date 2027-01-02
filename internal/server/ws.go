@@ -184,6 +184,7 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 		LLM:      deps.LLM,
 		TTS:      deps.TTS,
 		Tools:    deps.Tools,
+		Glyphs:   deps.Glyphs,
 		History:  deps.History,
 		Devices:  deps.Devices,
 		Registry: deps.Sessions,
@@ -202,6 +203,7 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 		cancel()
 		_ = out.Close()
 	})
+	deps.Sessions.SetSender(sid, sess.SendControlJSON)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

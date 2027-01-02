@@ -10,7 +10,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +25,8 @@ type AuthInfo struct {
 // Hooks are callbacks provided by the transport layer.
 type Hooks struct {
 	Authenticate func(clientID, username, password, remoteAddr string) (AuthInfo, error)
+	OnConnect    func(c *Client)
+	OnSubscribe  func(c *Client, topic string)
 	OnPublish    func(c *Client, topic string, payload []byte)
 	OnDisconnect func(c *Client)
 }
@@ -32,6 +36,7 @@ type Server struct {
 	ln           net.Listener
 	publishTopic string
 	hooks        Hooks
+	subSeq       atomic.Uint64
 
 	mu      sync.Mutex
 	clients map[string]*Client
@@ -56,6 +61,36 @@ func (s *Server) Client(clientID string) *Client {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.clients[clientID]
+}
+
+// ClientsByMacSafe returns connected clients matching macSafe (case-insensitive).
+func (s *Server) ClientsByMacSafe(macSafe string) []*Client {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*Client
+	for _, c := range s.clients {
+		if strings.EqualFold(c.MacSafe(), macSafe) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// ConnectedMacSafes returns the set of mac_safe IDs that currently have a subscribed P2P client.
+func (s *Server) ConnectedMacSafes() map[string]bool {
+	s.mu.Lock()
+	list := make([]*Client, 0, len(s.clients))
+	for _, c := range s.clients {
+		list = append(list, c)
+	}
+	s.mu.Unlock()
+	out := make(map[string]bool)
+	for _, c := range list {
+		if ms := c.MacSafe(); ms != "" && c.IsSubscribed("devices/p2p/"+ms) {
+			out[ms] = true
+		}
+	}
+	return out
 }
 
 // Serve accepts connections until Close is called.
@@ -162,6 +197,7 @@ type Client struct {
 	closed    sync.Once
 	subsMu    sync.Mutex
 	subs      map[string]bool
+	subSeq    atomic.Uint64
 }
 
 func (c *Client) ClientID() string   { return c.clientID }
@@ -169,6 +205,15 @@ func (c *Client) Username() string   { return c.username }
 func (c *Client) MacSafe() string    { return c.auth.MacSafe }
 func (c *Client) DeviceID() string   { return c.auth.DeviceID }
 func (c *Client) RemoteAddr() string { return c.conn.RemoteAddr().String() }
+func (c *Client) SubSeq() uint64     { return c.subSeq.Load() }
+
+// IsSubscribed reports whether the client is currently subscribed to topic.
+func (c *Client) IsSubscribed(topic string) bool {
+	c.subsMu.Lock()
+	ok := c.subs[topic]
+	c.subsMu.Unlock()
+	return ok
+}
 
 // Close closes the underlying connection.
 func (c *Client) Close() error {
@@ -371,6 +416,14 @@ func (s *Server) handleConnect(c *Client, body []byte) bool {
 	c.username = username
 	c.auth = info
 	c.keepAlive = time.Duration(keepAlive) * time.Second
+	// xiaozhi-esp32's MqttProtocol never sends an explicit SUBSCRIBE packet;
+	// upstream xiaozhi-mqtt-gateway implicitly routes devices/p2p/<mac_safe> on CONNECT.
+	if info.MacSafe != "" {
+		c.subsMu.Lock()
+		c.subs["devices/p2p/"+info.MacSafe] = true
+		c.subsMu.Unlock()
+		c.subSeq.Store(s.subSeq.Add(1))
+	}
 	// replace any existing client with the same clientID
 	s.mu.Lock()
 	if old, ok := s.clients[clientID]; ok && old != c {
@@ -380,6 +433,9 @@ func (s *Server) handleConnect(c *Client, body []byte) bool {
 	s.mu.Unlock()
 	if err := c.sendConnack(0); err != nil {
 		return false
+	}
+	if s.hooks.OnConnect != nil {
+		s.hooks.OnConnect(c)
 	}
 	return true
 }
@@ -391,6 +447,7 @@ func (s *Server) handleSubscribe(c *Client, pkt packet) bool {
 	packetID := binary.BigEndian.Uint16(pkt.body[:2])
 	rest := pkt.body[2:]
 	granted := []byte{}
+	var subscribedTopics []string
 	allowedTopic := "devices/p2p/" + c.MacSafe()
 	for len(rest) > 0 {
 		topic, r, err := readString(rest)
@@ -405,11 +462,21 @@ func (s *Server) handleSubscribe(c *Client, pkt packet) bool {
 		c.subsMu.Lock()
 		c.subs[topic] = true
 		c.subsMu.Unlock()
+		c.subSeq.Store(s.subSeq.Add(1))
+		subscribedTopics = append(subscribedTopics, topic)
 		granted = append(granted, 1) // QoS 1 granted
 	}
 	body := []byte{byte(packetID >> 8), byte(packetID)}
 	body = append(body, granted...)
-	return c.writePacket(0x90, body) == nil
+	if err := c.writePacket(0x90, body); err != nil {
+		return false
+	}
+	if s.hooks.OnSubscribe != nil {
+		for _, topic := range subscribedTopics {
+			s.hooks.OnSubscribe(c, topic)
+		}
+	}
+	return true
 }
 
 func (s *Server) handleUnsubscribe(c *Client, pkt packet) bool {

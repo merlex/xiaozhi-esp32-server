@@ -509,3 +509,30 @@ audio:
 		t.Fatalf("default audio provenance=%+v", got)
 	}
 }
+
+func TestDeviceMessagesProvenance(t *testing.T) {
+	basePath, _ := setupBase(t, "")
+	loaded, err := Load(basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{
+		"server.public_http_url",
+		"notify.enabled", "notify.ttl", "notify.max_clips", "notify.max_bytes", "notify.max_clip_bytes", "notify.sample_rate",
+	} {
+		got, ok := loaded.Provenance[k]
+		if !ok || got.Applicability != "immediate_global" {
+			t.Fatalf("%s provenance=%+v, want immediate_global", k, got)
+		}
+	}
+	for _, k := range []string{
+		"chat.emotions.enabled",
+		"chat.wake_word.mode", "chat.wake_word.phrases", "chat.wake_word.reply_text", "chat.wake_word.emotion",
+		"glyph_push.enabled", "glyph_push.manifests", "glyph_push.max_glyphs", "glyph_push.max_bitmap_bytes",
+	} {
+		got, ok := loaded.Provenance[k]
+		if !ok || got.Applicability != "new_sessions" {
+			t.Fatalf("%s provenance=%+v, want new_sessions", k, got)
+		}
+	}
+}

@@ -18,18 +18,20 @@ import (
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/admin"
 	"github.com/merlex/xiaozhi-esp32-server/internal/auth"
+	"github.com/merlex/xiaozhi-esp32-server/internal/notify"
 	"github.com/merlex/xiaozhi-esp32-server/internal/protocol"
 	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
 )
 
-// HTTP serves the OTA endpoint, healthz and the admin UI/API.
+// HTTP serves the OTA endpoint, notify audio clips, healthz and the admin UI/API.
 type HTTP struct {
-	prov   *xruntime.Provider
-	logger *slog.Logger
-	admin  *admin.Handler
-	srv    *http.Server
-	ln     net.Listener
-	mu     sync.Mutex
+	prov        *xruntime.Provider
+	logger      *slog.Logger
+	admin       *admin.Handler
+	notifyStore *notify.Store
+	srv         *http.Server
+	ln          net.Listener
+	mu          sync.Mutex
 
 	connMu sync.Mutex
 	conns  map[net.Conn]connInfo
@@ -40,11 +42,11 @@ type connInfo struct {
 	since time.Time
 }
 
-func NewHTTP(prov *xruntime.Provider, adminH *admin.Handler, logger *slog.Logger) *HTTP {
+func NewHTTP(prov *xruntime.Provider, adminH *admin.Handler, notifyStore *notify.Store, logger *slog.Logger) *HTTP {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &HTTP{prov: prov, logger: logger, admin: adminH}
+	return &HTTP{prov: prov, logger: logger, admin: adminH, notifyStore: notifyStore}
 }
 
 // Handler builds the HTTP mux (exposed for tests).
@@ -55,6 +57,7 @@ func (h *HTTP) Handler() http.Handler {
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	mux.HandleFunc("/xiaozhi/ota/", h.handleOTA)
+	mux.HandleFunc("/xiaozhi/notify/", h.handleNotifyAudio)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/admin") {
 			http.NotFound(w, r)
@@ -142,6 +145,41 @@ func (h *HTTP) Shutdown(ctx context.Context) error {
 				_ = c.Close()
 			}
 		}
+	}
+}
+
+func (h *HTTP) handleNotifyAudio(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.notifyStore == nil {
+		http.NotFound(w, r)
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/xiaozhi/notify/")
+	if !strings.HasSuffix(name, ".ogg") {
+		http.NotFound(w, r)
+		return
+	}
+	token := strings.TrimSuffix(name, ".ogg")
+	if !notify.IsValidToken(token) {
+		http.NotFound(w, r)
+		return
+	}
+	data, ok := h.notifyStore.Get(token)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "audio/ogg")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(data)
 	}
 }
 
