@@ -2,7 +2,7 @@ import { apiFetch, esc } from './api.js';
 import { t } from './i18n/index.js';
 
 const SECTION_KEYS = [
-  'server', 'admin', 'chat', 'audio', 'vad', 'asr', 'llm', 'tts',
+  'server', 'admin', 'chat', 'audio', 'vad', 'asr', 'llm', 'tts', 'vision',
   'mqttudp', 'mcp', 'tools', 'media', 'notify', 'glyph_push', 'observability', 'log',
 ];
 

@@ -211,7 +211,10 @@ func TestE2EDeviceMCPWebSocket(t *testing.T) {
 			payload := m["payload"].(map[string]any)
 			id := payload["id"]
 			var result any
+			var rpcErr map[string]any
 			switch payload["method"] {
+			case "server/discover":
+				rpcErr = map[string]any{"code": -32601, "message": "Method not implemented"}
 			case "initialize":
 				result = map[string]any{"protocolVersion": "2024-11-05"}
 			case "tools/list":
@@ -229,7 +232,13 @@ func TestE2EDeviceMCPWebSocket(t *testing.T) {
 				called.Store(true)
 				result = map[string]any{"content": []map[string]any{{"type": "text", "text": "vol=70"}}}
 			}
-			reply, _ := json.Marshal(map[string]any{"type": "mcp", "payload": map[string]any{"jsonrpc": "2.0", "id": id, "result": result}})
+			inner := map[string]any{"jsonrpc": "2.0", "id": id}
+			if rpcErr != nil {
+				inner["error"] = rpcErr
+			} else {
+				inner["result"] = result
+			}
+			reply, _ := json.Marshal(map[string]any{"type": "mcp", "payload": inner})
 			_ = conn.Write(ctx, websocket.MessageText, reply)
 		case "tts":
 			if m["state"] == "stop" {
@@ -300,7 +309,10 @@ func TestE2EDeviceMCPMQTT(t *testing.T) {
 				payload := m["payload"].(map[string]any)
 				id := payload["id"]
 				var result any
+				var rpcErr map[string]any
 				switch payload["method"] {
+				case "server/discover":
+					rpcErr = map[string]any{"code": -32601, "message": "Method not implemented"}
 				case "initialize":
 					result = map[string]any{"protocolVersion": "2024-11-05"}
 				case "tools/list":
@@ -318,7 +330,13 @@ func TestE2EDeviceMCPMQTT(t *testing.T) {
 					called.Store(true)
 					result = map[string]any{"content": []map[string]any{{"type": "text", "text": "vol=40"}}}
 				}
-				reply, _ := json.Marshal(map[string]any{"type": "mcp", "payload": map[string]any{"jsonrpc": "2.0", "id": id, "result": result}})
+				inner := map[string]any{"jsonrpc": "2.0", "id": id}
+				if rpcErr != nil {
+					inner["error"] = rpcErr
+				} else {
+					inner["result"] = result
+				}
+				reply, _ := json.Marshal(map[string]any{"type": "mcp", "payload": inner})
 				_ = c.Publish("device-server", reply, 1)
 			case "tts":
 				if m["state"] == "stop" {

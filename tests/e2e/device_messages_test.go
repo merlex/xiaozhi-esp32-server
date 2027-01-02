@@ -92,6 +92,9 @@ notify:
   max_bytes: 1048576
   max_clip_bytes: 524288
   sample_rate: 16000
+mcp:
+  device:
+    enabled: false
 mqttudp:
   enabled: true
   mqtt_listen: "127.0.0.1:%d"

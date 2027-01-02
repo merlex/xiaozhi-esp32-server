@@ -19,6 +19,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/sessionreg"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tts"
+	"github.com/merlex/xiaozhi-esp32-server/internal/vision"
 )
 
 // Deps is an immutable snapshot of config + providers + shared stores.
@@ -30,6 +31,7 @@ type Deps struct {
 	TTS      tts.Synthesizer
 	MCP      *mcp.Manager
 	Tools    *tools.Registry
+	Vision   *vision.Service
 	Glyphs   *glyphs.Provider
 	History  *dialog.Store
 	Devices  *device.Registry
@@ -114,6 +116,22 @@ type buildOptions struct {
 	extraProviders []tools.Provider
 	revision       string
 	obs            *observability.Collector
+	visionTokens   *vision.TokenManager
+	httpAddr       func() string
+}
+
+// WithVisionTokens shares a process-wide Vision HMAC key across config reloads.
+func WithVisionTokens(tm *vision.TokenManager) BuildOption {
+	return func(o *buildOptions) {
+		o.visionTokens = tm
+	}
+}
+
+// WithHTTPAddr supplies the actual bound HTTP listener address for device-facing URL fallbacks.
+func WithHTTPAddr(fn func() string) BuildOption {
+	return func(o *buildOptions) {
+		o.httpAddr = fn
+	}
 }
 
 // WithObservability attaches the observability collector to the snapshot and tool registry.
@@ -174,9 +192,18 @@ func Prepare(cfg *config.Config, logger *slog.Logger, history *dialog.Store, dev
 	if cfg.GlyphPush.Enabled && len(cfg.GlyphPush.Manifests) > 0 {
 		gp = glyphs.NewProvider(cfg.GlyphPush.Manifests, cfg.GlyphPush.MaxGlyphs, cfg.GlyphPush.MaxBitmapBytes, logger)
 	}
+	visionTokens := bo.visionTokens
+	if visionTokens == nil {
+		tm, err := vision.NewTokenManager()
+		if err != nil {
+			return nil, err
+		}
+		visionTokens = tm
+	}
+	visionSvc := vision.NewService(cfg, visionTokens, logger, bo.obs, bo.httpAddr)
 	return &Deps{
 		Cfg: cfg, Revision: bo.revision, ASR: a, LLM: l, TTS: t,
-		MCP: mcpMgr, Tools: reg, Glyphs: gp,
+		MCP: mcpMgr, Tools: reg, Vision: visionSvc, Glyphs: gp,
 		History: history, Devices: devices, Sessions: sessions, Metrics: m, Obs: bo.obs, Logger: logger,
 	}, nil
 }

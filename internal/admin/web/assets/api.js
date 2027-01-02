@@ -64,7 +64,9 @@ export async function apiFetch(path, options = {}) {
   const { method = 'GET', body = null, signal } = options;
   const headers = { Authorization: 'Bearer ' + getToken() };
   let payload;
-  if (body !== null && body !== undefined) {
+  if (typeof FormData !== 'undefined' && body instanceof FormData) {
+    payload = body;
+  } else if (body !== null && body !== undefined) {
     headers['Content-Type'] = 'application/json';
     payload = JSON.stringify(body);
   }

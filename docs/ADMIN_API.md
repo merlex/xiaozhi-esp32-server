@@ -27,6 +27,10 @@ Failed auth attempts are rate-limited per client IP (10 failures/minute -> `429 
 | `GET /admin/api/mcp/servers` | Runtime status of configured MCP servers (`name`, `transport`, `enabled`, `status`, `tool_count`, `error`). |
 | `GET /admin/api/mcp/tools` | Currently registered and allowlisted tools. |
 | `POST /admin/api/mcp/test` | Invoke a single non-session tool (respects `confirm` and `session_only`). |
+| `GET /admin/api/devices/{id}/mcp/tools` | List all device MCP tools (`withUserTools: true`) with `user_only`/`risk`/`enabled` badges, negotiated protocol revision, Vision capability, and `allow_firmware_tools`. |
+| `POST /admin/api/devices/{id}/mcp/call` | Call a device MCP tool (including user-only) with `confirm`/firmware policy and URL validation. |
+| `POST /admin/api/devices/{id}/mcp/snapshot` | Take a screen snapshot via temporary devmedia upload and return JPEG base64. |
+| `POST /admin/api/devices/{id}/mcp/preview` | Send a multipart image file or external URL to `self.screen.preview_image`. |
 | `POST /admin/api/reload` | Reload base YAML + overlay + env atomically (serialized with `PATCH /admin/api/settings`). |
 
 ---
@@ -36,6 +40,8 @@ Failed auth attempts are rate-limited per client IP (10 failures/minute -> `429 
 ### `GET /admin/api/settings`
 
 Returns editable settings (Q1 scope: `mcp`, `tools`, `media`), current `revision`, field provenance, secret presence flags, and startup-captured read-only parameters. Secrets are **never** returned.
+
+`vision.*` and `mcp.device.allow_firmware_tools` are read-only base-YAML settings (no `PATCH /admin/api/settings` support); they appear as `new_sessions` provenance in `GET /admin/api/settings`, are shown in `GET /admin/api/config` with secrets masked (`vision.openai.api_key`, `vision.external_token`, and every value of `vision.openai.extra_headers`/`llm.openai.extra_headers`), and can be changed via YAML + `POST /admin/api/reload`. `XIAOZHI_VISION_API_KEY` overrides `vision.openai.api_key` and participates in the config revision hash. Empty `vision.openai.base_url`/`api_key`/`model` inherit `llm.openai.*`.
 
 Editable endpoint URLs must not contain userinfo (`user:password@host` or `user@host`), including URLs supplied in base YAML or an existing overlay. Move MCP authentication to secret `headers.Authorization` before reloading an older configuration that used URL credentials. Validation and draft-probe errors never echo the rejected URL.
 
@@ -258,8 +264,8 @@ Supported `type` values:
 
 | Fields | Applicability | Edited via `/admin/api/settings` |
 |---|---|---|
-| `mcp.*` (except `allow_private_endpoints`, `allowed_private_hosts`), `tools.*` (except `search.allow_private_endpoints`, `search.allowed_private_hosts`), `media.*` (except `allow_private_streams`) | `new_sessions` | Yes (stdio servers read-only per Q3) |
-| `mcp.allow_private_endpoints`, `mcp.allowed_private_hosts`, `tools.search.allow_private_endpoints`, `tools.search.allowed_private_hosts`, `media.allow_private_streams` | `new_sessions` | No (base YAML security policy only) |
+| `mcp.*` (except `allow_private_endpoints`, `allowed_private_hosts`, `device.allow_firmware_tools`), `tools.*` (except `search.allow_private_endpoints`, `search.allowed_private_hosts`), `media.*` (except `allow_private_streams`) | `new_sessions` | Yes (stdio servers read-only per Q3) |
+| `mcp.allow_private_endpoints`, `mcp.allowed_private_hosts`, `mcp.device.allow_firmware_tools`, `vision.*`, `tools.search.allow_private_endpoints`, `tools.search.allowed_private_hosts`, `media.allow_private_streams` | `new_sessions` | No (base YAML security policy / read-only YAML; reload via YAML) |
 | `asr.*`, `llm.*`, `tts.*`, `audio.*`, `chat.system_prompt`, `chat.barge_in`, `chat.clean_tts_text`, `chat.abort_late_window`, `chat.idle_timeout`, `chat.*_timeout`, `chat.max_history_*`, `vad.*`, `log.format`, `server.ws_protocol_version` | `new_sessions` | No (read-only in v1 per Q1; reload via YAML) |
 | `log.level`, `server.public_http_url`, `notify.*` | `immediate_global` | No (read-only in v1; hot-reloadable via YAML) |
 | `chat.emotions.enabled`, `chat.wake_word.*`, `glyph_push.*` | `new_sessions` | No (read-only in v1; reload via YAML) |
@@ -286,7 +292,7 @@ Supported `type` values:
 
 - `GET /admin/api/status`: includes `mqtt_connected_devices` (count of authenticated MQTT P2P clients, including idle devices without an active audio session).
 - `GET /admin/api/devices`: returns array of known device summaries enriched with `online` (`len(active_sessions) > 0`), `mqtt_connected` (authenticated MQTT client connected for P2P routing on `devices/p2p/<mac_safe>`, even without explicit `SUBSCRIBE` or UDP session), `active_sessions` count, and observed metadata (`capabilities.glyph_push`, `text_font`).
-- `GET /admin/api/devices/{id}`: returns full device card (`device`, `online`, `mqtt_connected`, `active_sessions` with `config_revision`) or `404 Not Found`. Device ID lookup normalizes `:` and `_` case-insensitively.
+- `GET /admin/api/devices/{id}`: returns full device card (`device`, `online`, `mqtt_connected`, `active_sessions` with `config_revision`) or `404 Not Found`. Observed `capabilities` include `mcp_20260728`, `mcp_protocol_version`, and `vision_capable` in addition to `aec`/`mcp`/`udp_probe`/`glyph_push`, so they remain visible for offline known devices. Device ID lookup normalizes `:` and `_` case-insensitively.
 - `POST /admin/api/devices/{id}/notify` (body ≤ 64 KiB): disabled entirely (`400 Bad Request`) when `notify.enabled: false`. Sends `{"type":"notify","audio_url":"...","subtitles":[...]}` to an online device (idle MQTT preferred if connected, otherwise WebSocket — never duplicated). Accepts **exactly one** of:
   - external `audio_url` (`http|https`, no userinfo) + optional `subtitles` (`start_ms >= 0`, non-empty `text`);
   - `text` (≤ 1000 runes, no `subtitles`) — synthesized via TTS (overall synthesis deadline) into mono Ogg Opus and served temporarily at `GET|HEAD /xiaozhi/notify/<64 hex>.ogg` (`Content-Type: audio/ogg`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `405` on other methods).
@@ -298,6 +304,16 @@ Supported `type` values:
 
 Push commands emit sanitized `device_command` audit events (`stage: "transport"`) without notification text, alert messages, or `custom.payload` bodies.
 
+### Device MCP / Vision / user-only endpoints
+
+The admin contour resolves a live device MCP connection (MQTT connection-level client preferred, otherwise a session-owned WebSocket client). Device model-facing tools continue to use `withUserTools: false`; admin endpoints never widen the LLM catalog. MQTT connections keep their connection-level `DeviceClient` across voice sessions (session completion detaches the voice session without closing MQTT; repeated `hello` on the same connection restarts the session without dropping the client), so admin calls work for both idle devices and after a voice session; `mcp.device.enabled: false` hides the client from both LLM and admin while enabled, and reloaded `vision.*`/camera timeout settings take effect on the next call. All calls emit `device_command` audit events named `mcp:<tool>` without arguments or result contents.
+
+- `GET /admin/api/devices/{id}/mcp/tools` → `200 {"ok":true,"transport":"mqtt|websocket","protocol_version":"2026-07-28|2024-11-05","vision_capable":bool,"allow_firmware_tools":bool,"tools":[{"name","description","input_schema","user_only","risk","enabled"}]}`. Risk mapping: `safe` for `self.get_system_info`, `self.screen.get_info`, `self.screen.snapshot`, `self.screen.preview_image` and model-facing tools (`user_only:false`, including `self.camera.take_photo`); `firmware` for `self.upgrade_firmware` and `self.assets.set_download_url`; `confirm` for `self.reboot` and every other user-only/custom tool by default. Firmware tools have `enabled:false` while `mcp.device.allow_firmware_tools` is `false`. Offline/closed device → `404`; list failure → `502`.
+- `POST /admin/api/devices/{id}/mcp/call` (body ≤ 64 KiB): `{"name","arguments","confirm"}` → `{"ok","transport","content","is_error"}`. Returns `400` for invalid JSON/arguments/unknown tool/invalid URL, `404` if offline, `403` when a `firmware` tool is called with `allow_firmware_tools: false`, `409` when `confirm: true` is missing for `confirm`/`firmware` tools, `504` on device timeout, `502` on other device/MCP errors. `self.upgrade_firmware`, `self.assets.set_download_url`, `self.screen.snapshot`, and `self.screen.preview_image` require a non-empty strict `http`/`https` `url` argument (rejecting whitespace/control characters/userinfo; protects against the firmware's description-default bug in `self.upgrade_firmware`). `self.camera.take_photo` is allowed for diagnostics and uses `max(mcp.tool_timeout, mcp.device.timeout, vision.timeout + 10s)` without a hard `20s` cap; other tools use the device timeout.
+- `POST /admin/api/devices/{id}/mcp/snapshot` (body ≤ 4 KiB): `{"quality":1..100}` (default 80) → `200 {"ok":true,"transport","content_type":"image/jpeg","bytes","data_base64"}`. Allocates a one-time in-memory upload slot (TTL 60s, max 16 slots / 16 MiB, file ≤ 2 MiB), sends its URL to `self.screen.snapshot`, waits up to 20s, and returns the uploaded JPEG. Timeout → `504`, missing upload/tool error → `502`.
+- `POST /admin/api/devices/{id}/mcp/preview`: either multipart `file` (≤ 2 MiB, JPEG/PNG/GIF/BMP/WebP magic bytes; served temporarily with explicit `Content-Length`) or JSON `{"url"}` (strict `http`/`https` URL). Calls `self.screen.preview_image` with 20s timeout → `200 {"ok":true,"transport","bytes"}` (`bytes` is uploaded size, `0` for external URL). Note: for an external URL the device downloads the file itself, so that server **must** return an explicit `Content-Length` (not chunked). Invalid/missing file or URL → `400`, oversized multipart → `413`, offline → `404`, device failure → `502`/`504`.
+- Public URLs for device-facing Vision/devmedia endpoints resolve as: `vision.public_url` → `server.public_http_url` → `http://<ws_request_host>:<http_port>` (WebSocket) or `http://<mqttudp.mqtt_external_host>:<http_port>` (MQTT), using the actual bound HTTP port when configured as `:0`. Host values are validated (control characters, whitespace, userinfo, and path/query delimiters rejected); bracketed IPv6 hosts are normalized before joining with the port. If the fallback resolves to loopback/unspecified (`127.0.0.1`, `::`, `localhost`), a warning is logged and the admin should configure `vision.public_url` or `server.public_http_url` for real devices behind NAT/Docker.
+
 ---
 
 ## 6. Observability Endpoints
@@ -306,7 +322,7 @@ Push commands emit sanitized `device_command` audit events (`stage: "transport"`
 
 Query params:
 - `from`, `to` (RFC3339 or unix milliseconds; default: last 24h)
-- `device_id`, `session_id`, `level` (`info|warn|error`), `kind` (`session_connect|session_disconnect|turn_start|turn_finish|turn_abort|stage_error|tool_call|radio_start|radio_stop|radio_error|config_change|device_command|wake_word`)
+- `device_id`, `session_id`, `level` (`info|warn|error`), `kind` (`session_connect|session_disconnect|turn_start|turn_finish|turn_abort|stage_error|tool_call|vision_explain|radio_start|radio_stop|radio_error|config_change|device_command|wake_word`). Vision requests record stage `vision` latency/error metrics and metadata-only events (`vision_explain` on success, `stage_error` on failure; `outcome`, `error_code`, `image_bytes`; never question, photo, token, or VLM answer).
 - `limit` (1..200, default 50)
 - `cursor` (opaque pagination cursor)
 
@@ -377,7 +393,7 @@ Fixed prior to Stage 5 implementation:
 | In-memory device keys per bucket cap | `512` devices (overflow bucketed into `_overflow` + `dropped_aggregates`) |
 | In-memory total resident keys cap | `4096` `(bucket, device)` entries |
 | In-memory tool keys per device-bucket cap | `64` tools (overflow bucketed into `_other`) |
-| Stage / outcome key sets | Fixed enums (`asr`, `llm`, `tts`, `tool`, `media`, `config`, `transport`, `other`; `ok`, `error`, `aborted`, `timeout`) |
+| Stage / outcome key sets | Fixed enums (`asr`, `llm`, `tts`, `tool`, `vision`, `media`, `config`, `transport`, `other`; `ok`, `error`, `aborted`, `timeout`) |
 | Event message length | Max `256` bytes, no dialogue/audio/tool arguments/secrets |
 
 Load-test acceptance criteria (same environment, `XIAOZHI_LOAD_TEST=1`, 1 and 5 concurrent sessions):

@@ -2,15 +2,15 @@
 # Copy to configs/config.yaml (or pass -config) and adjust.
 # Secrets and ASR overrides can also be provided via env:
 #   XIAOZHI_SERVER_AUTH_SECRET, XIAOZHI_ASR_API_KEY, XIAOZHI_LLM_API_KEY,
-#   XIAOZHI_TTS_API_KEY, XIAOZHI_TOOLS_SEARCH_API_KEY, XIAOZHI_TOOLS_SEARCH_FOLDER_ID,
-#   XIAOZHI_MQTT_SIGNATURE_KEY, XIAOZHI_ADMIN_TOKEN,
+#   XIAOZHI_VISION_API_KEY, XIAOZHI_TTS_API_KEY, XIAOZHI_TOOLS_SEARCH_API_KEY,
+#   XIAOZHI_TOOLS_SEARCH_FOLDER_ID, XIAOZHI_MQTT_SIGNATURE_KEY, XIAOZHI_ADMIN_TOKEN,
 #   XIAOZHI_ASR_BASE_URL, XIAOZHI_ASR_MODEL, XIAOZHI_ASR_LANGUAGE
 
 server:
   http_listen: "0.0.0.0:8003"   # OTA + healthz + admin
   ws_listen: "0.0.0.0:8000"     # WebSocket /xiaozhi/v1/
   public_ws_url: ""              # optional: ws://host:8000/xiaozhi/v1/
-  public_http_url: ""            # optional: http://host:8003 (used for temporary /xiaozhi/notify/<token>.ogg URLs)
+  public_http_url: ""            # optional: http://host:8003 (used for /xiaozhi/notify/, /xiaozhi/vision/explain and device media URLs)
   ws_protocol_version: 1         # WebSocket binary protocol advertised in OTA: 1 | 2 | 3 (server accepts all three)
   timezone_offset: 8             # hours; OTA returns timezone_offset * 60 minutes
   auth:                          # WebSocket auth (upstream HMAC token, not JWT)
@@ -144,8 +144,9 @@ mcp:                             # MCP / tool calling (disabled by default)
     - mcp__search__*
   confirm_tools: []              # tools requiring explicit voice confirmation before execution
   device:
-    enabled: true                # active only when mcp.enabled is true
+    enabled: true                # device MCP transport (model tools require mcp.enabled; admin tools work when device+admin enabled)
     timeout: "5s"
+    allow_firmware_tools: false  # base YAML only: allow self.upgrade_firmware and self.assets.set_download_url via admin API
   allow_private_endpoints: false # base YAML only: allow HTTP MCP endpoints on loopback/private IPs
   allowed_private_hosts: []      # base YAML only: optional exact hostnames, IPs, or CIDRs
   servers:
@@ -165,6 +166,26 @@ mcp:                             # MCP / tool calling (disabled by default)
       headers: {}                # authentication belongs here (e.g. Authorization), values are secret
       enabled: false
       confirm_tools: []
+
+vision:                          # camera / Vision (self.camera.take_photo -> POST /xiaozhi/vision/explain)
+  enabled: false                 # local OpenAI-compatible VLM and/or external Vision credentials
+  provider: "openai"             # openai | external (external sends url/token directly to device)
+  public_url: ""                 # optional http://host:8003 override for device-facing Vision/media URLs (heartbeat behind NAT/Docker; falls back to server.public_http_url then request/MQTT host + HTTP port)
+  external_url: ""               # required for provider: external (must be http/https)
+  external_token: ""             # optional static bearer token for provider: external
+  max_image_bytes: 4194304       # 64 KiB .. 16 MiB (default 4 MiB)
+  max_concurrency: 4             # concurrent local VLM requests
+  timeout: "30s"                 # VLM request timeout
+  system_prompt: "You are a helpful visual assistant. Answer the question about the image concisely."
+  allow_private_endpoints: false # base YAML only: allow local/private VLM endpoints (e.g. Ollama)
+  allowed_private_hosts: []      # base YAML only: exact hostnames, IPs, or CIDRs
+  openai:                        # OpenAI-compatible POST {base_url}/chat/completions
+    base_url: ""                 # empty = inherit llm.openai.base_url
+    api_key: ""                  # or XIAOZHI_VISION_API_KEY; empty = inherit llm.openai.api_key
+    model: ""                    # empty = inherit llm.openai.model
+    max_tokens: 512
+    temperature: 0
+    extra_headers: {}            # masked in /admin/api/config
 
 tools:
   weather:

@@ -26,6 +26,8 @@ var webFS embed.FS
 const (
 	maxSettingsBodyBytes = 256 * 1024
 	maxTestBodyBytes     = 64 * 1024
+	maxSnapshotBodyBytes = 4 * 1024
+	maxPreviewBodyBytes  = 2*1024*1024 + 64*1024
 	maxConcurrentProbes  = 4
 	maxConcurrentQueries = 8
 	maxHistoryRange      = 31 * 24 * time.Hour
@@ -74,6 +76,10 @@ type Backend interface {
 	MCPServers() any
 	MCPTools(ctx context.Context) any
 	TestMCPTool(ctx context.Context, name string, args json.RawMessage, confirm bool) (any, int)
+	DeviceMCPTools(ctx context.Context, deviceID string) (any, int)
+	CallDeviceMCPTool(ctx context.Context, deviceID, reqHost string, body []byte) (any, int)
+	DeviceMCPSnapshot(ctx context.Context, deviceID, reqHost string, body []byte) (any, int)
+	DeviceMCPPreview(ctx context.Context, deviceID, reqHost, contentType string, body []byte) (any, int)
 	Reload() error
 }
 
@@ -211,29 +217,65 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
 			rawID := rest[:slash]
 			action := rest[slash+1:]
-			switch action {
-			case "notify", "alert", "system", "custom", "emotion":
-			default:
-				writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
-				return
-			}
-			if r.Method != http.MethodPost {
-				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
-				return
-			}
 			id, err := url.PathUnescape(rawID)
 			if err != nil || strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid device id"})
 				return
 			}
-			body, code, err := readLimitedBody(w, r, maxTestBodyBytes)
-			if err != nil {
-				writeJSON(w, code, map[string]any{"error": err.Error()})
+			switch action {
+			case "mcp/tools":
+				if r.Method != http.MethodGet {
+					writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+					return
+				}
+				out, status := h.backend.DeviceMCPTools(r.Context(), id)
+				writeJSON(w, status, out)
+				return
+			case "mcp/call", "mcp/snapshot", "mcp/preview":
+				if r.Method != http.MethodPost {
+					writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+					return
+				}
+				limit := int64(maxTestBodyBytes)
+				if action == "mcp/snapshot" {
+					limit = maxSnapshotBodyBytes
+				} else if action == "mcp/preview" {
+					limit = maxPreviewBodyBytes
+				}
+				body, code, err := readLimitedBody(w, r, limit)
+				if err != nil {
+					writeJSON(w, code, map[string]any{"error": err.Error()})
+					return
+				}
+				var out any
+				var status int
+				switch action {
+				case "mcp/call":
+					out, status = h.backend.CallDeviceMCPTool(r.Context(), id, r.Host, body)
+				case "mcp/snapshot":
+					out, status = h.backend.DeviceMCPSnapshot(r.Context(), id, r.Host, body)
+				case "mcp/preview":
+					out, status = h.backend.DeviceMCPPreview(r.Context(), id, r.Host, r.Header.Get("Content-Type"), body)
+				}
+				writeJSON(w, status, out)
+				return
+			case "notify", "alert", "system", "custom", "emotion":
+				if r.Method != http.MethodPost {
+					writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+					return
+				}
+				body, code, err := readLimitedBody(w, r, maxTestBodyBytes)
+				if err != nil {
+					writeJSON(w, code, map[string]any{"error": err.Error()})
+					return
+				}
+				out, status := h.backend.SendDeviceCommand(r.Context(), id, action, r.Host, body)
+				writeJSON(w, status, out)
+				return
+			default:
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
 				return
 			}
-			out, status := h.backend.SendDeviceCommand(r.Context(), id, action, r.Host, body)
-			writeJSON(w, status, out)
-			return
 		}
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})

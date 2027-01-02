@@ -135,6 +135,9 @@ tts:
     model: "m"
     voice: "v"
     response_format: "pcm"
+mcp:
+  device:
+    enabled: false
 mqttudp:
   enabled: %v
   mqtt_listen: "127.0.0.1:%d"

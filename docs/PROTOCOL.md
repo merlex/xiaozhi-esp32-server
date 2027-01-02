@@ -7,6 +7,9 @@
 | Метод | Путь | Назначение |
 |---|---|---|
 | POST | `/xiaozhi/ota/` | OTA: параметры подключения + `server_time` + `firmware` |
+| POST | `/xiaozhi/vision/explain` | локальный Vision/Explain для `self.camera.take_photo` (`multipart/form-data` с `question` и `file`) |
+| POST | `/xiaozhi/device-media/upload/<64 hex>.jpg` | одноразовая загрузка JPEG-скриншота экрана от устройства (`multipart/form-data`, поле `file`) |
+| GET, HEAD | `/xiaozhi/device-media/preview/<64 hex>.<ext>` | временная раздача изображения для `self.screen.preview_image` с явным `Content-Length` |
 | GET | `/healthz` | `{"status":"ok"}` |
 | GET | `/admin/` | HTML-оболочка админки (если админка включена, иначе 404) |
 | * | `/admin/api/*` | JSON API под `Authorization: Bearer <admin.token>` |
@@ -48,7 +51,7 @@
 
 `mac_safe` — `device-id`, в котором `:` заменено на `_`; `model_safe` — `device-model`, где `:` и пробел заменены на `_`.
 Пароль MQTT подписывается при непустом `mqttudp.signature_key` **независимо** от `server.auth.enabled`.
-Для отображения в админ-панели сервер сохраняет в `device.Registry` только **фактически переданные** в OTA модель и версию прошивки (значения по умолчанию `"default"`/`"0.0.0"` в реестр не записываются), не увеличивая счётчик сессий; при `mqttudp.enabled: true` используется ключ `mac_safe` для корреляции с MQTT+UDP-сессиями. Из `hello` сохраняются только согласованные `audio_params`, `ws_protocol_version` (для WebSocket) и флаги `features` (`aec`, `mcp`, `udp_probe`), без сырых payload и секретов. Wire-формат сообщений не изменён.
+Для отображения в админ-панели сервер сохраняет в `device.Registry` только **фактически переданные** в OTA модель и версию прошивки (значения по умолчанию `"default"`/`"0.0.0"` в реестр не записываются), не увеличивая счётчик сессий; при `mqttudp.enabled: true` используется ключ `mac_safe` для корреляции с MQTT+UDP-сессиями. Из `hello` сохраняются только согласованные `audio_params`, `ws_protocol_version` (для WebSocket) и флаги `features` (`aec`, `mcp`, `mcp_20260728`, `udp_probe`, `glyph_push`), а также согласованные `mcp_protocol_version` и `vision_capable`, без сырых payload и секретов. Wire-формат сообщений не изменён.
 
 Токен WebSocket (upstream HMAC, не JWT):
 
@@ -72,7 +75,7 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 ```json
 {"type":"hello","version":1,"transport":"websocket",
  "audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":60},
- "features":{"aec":false,"mcp":true,"glyph_push":true},
+ "features":{"aec":false,"mcp":true,"mcp_20260728":true,"glyph_push":true},
  "text_font":{"bundle":"noto-v1","charset":"common","size":20,"bpp":4}}
 ```
 
@@ -109,7 +112,7 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
   - `start` — сброс аудиосостояний и буферов; `stop` — завершить накопленную реплику (manual/VAD); `detect` — сброс + обработка по `chat.wake_word.mode`: `"llm"` (дефолт, обратная совместимость — текст передаётся в LLM), `"reply"` (озвучка `reply_text` через TTS без вызова LLM и без записи в историю) или `"ignore"` (сброс аудио/VAD и опциональная эмоция). При непустом `chat.wake_word.phrases` режим применяется только к совпавшим фразам.
 - `{"type":"abort","reason":"..."}` — прерывание (см. §3). При `reason: "wake_word_detected"` сервер немедленно отменяет активный ход в обход `lateAbortUntil`, сбрасывает аудио/VAD (`asrEpoch++`) и фиксирует причину `"wake_word_detected"`; без `reason` сохраняется гибридный контракт `Q15=B`.
 - `{"type":"ping"}` → `pong`.
-- `{"type":"mcp","session_id":"...","payload":{"jsonrpc":"2.0","id":1,"method":"initialize|tools/list|tools/call","params":{...}}}` — JSON-RPC 2.0 запросы MCP устройства (если устройство передало `features.mcp: true` и включены `mcp.enabled` и `mcp.device.enabled`; `tools/list` передаёт `{"withUserTools":false}`). Ответ устройства — `{"type":"mcp","payload":{"jsonrpc":"2.0","id":1,"result":{...}}}`.
+- `{"type":"mcp","session_id":"...","payload":{"jsonrpc":"2.0","id":1,"method":"server/discover|initialize|tools/list|tools/call","params":{...}}}` — JSON-RPC 2.0 запросы MCP устройства (подробности в §4). Ответ устройства — `{"type":"mcp","payload":{"jsonrpc":"2.0","id":1,"result":{...}}}` (или `error`).
 - `{"type":"goodbye"}` — закрыть сессию.
 
 ### Аудио
@@ -198,3 +201,13 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 - Исходящее аудио: `timestamp = now_ms mod 2^32`, `sequence` инкрементируется на пакет.
 - Probe v2 (32 байта): `type=0x02|0x03, flags=0, payload_len=16, ssrc=connectionId, reserved=0, probe_seq>=1, tag=HMAC-SHA256(key, header[0:16])[0:16]`. На валидный PING сервер отвечает PONG с теми же `ssrc`/`probe_seq`; невалидный тег/поля — дроп.
 - Сессия закрывается по `goodbye`, разрыву MQTT, `udp_timeout` без валидных пакетов или `chat.idle_timeout`.
+
+## 5. MCP устройства, Vision и административные инструменты
+
+- **Версии:** сервер поддерживает современную ревизию MCP `2026-07-28` (`server/discover`, per-request `_meta`, `extensions`, `ttlMs`/`cacheScope`, `result.isError`, прямой `ImageContent`) и legacy `2024-11-05` (`initialize` + `capabilities.vision`). При `features.mcp_20260728: false` сразу выполняется legacy `initialize`. Иначе отправляется `server/discover` с целочисленным id и `_meta`; fallback на legacy допускается только при ошибке `-32601` или явном `supportedVersions` без `2026-07-28`, но с `2024-11-05`. Таймаут, обрыв, битый JSON, `-32022` и прочие ошибки завершают warmup без downgrade.
+- **Каталог для LLM:** `tools/list` всегда запрашивается с `withUserTools: false`; инструменты с `annotations.audience: ["user"]` дополнительно фильтруются, даже если устройство вернуло их вопреки фильтру. Кэш model-facing каталога обновляется лениво по `ttlMs` (при `-32602` на курсоре список перечитывается с первой страницы). Список для админки запрашивается отдельно с `withUserTools: true` и не расширяет каталог LLM.
+- **Транспорт и warmup:** на MQTT `server/discover`/warmup запускается на `CONNECT` (включая idle-устройства без UDP-сессии) с `session_id: ""`; тот же `DeviceClient` переиспользуется голосовой сессией (при `hello` получает её `session_id` и сбрасывается условно `ClearSessionID` при завершении сессии, не затирая id новой сессии, но закрывается только при отключении MQTT). Завершение голосовой сессии на MQTT отсоединяет только UDP-entry/сессию, сохраняя MQTT-соединение и connection-level `DeviceClient`; повторный `hello` на том же соединении перезапускает сессию аналогично (старая сессия отсоединяется, соединение не закрывается). На WebSocket клиент создаётся после `hello` и регистрируется в `sessionreg` для админки. MQTT-клиент читает актуальные `vision.*`/таймауты из текущего snapshot после reload.
+- **Vision:** для `2026-07-28` URL и токен передаются в каждом `tools/call` `self.camera.take_photo` в `params._meta["io.modelcontextprotocol/clientCapabilities"].extensions["me.xiaozhi/vision"]` (`url`, опционально `token`, TTL ~60 с). Для legacy `2024-11-05` они передаются в `initialize.params.capabilities.vision` (TTL ~2 ч); при остатке < 1 ч сервер проактивно повторяет идемпотентный `initialize` на `hello`/новой сессии (включая заимствованный MQTT-клиент) и перед вызовом камеры.
+- **`POST /xiaozhi/vision/explain`:** локальный эндпоинт активен при `vision.enabled: true` и `vision.provider: "openai"`. Принимает `multipart/form-data` (`question`, `file` JPEG/PNG/WebP ≤ `vision.max_image_bytes`) и заголовки `Device-Id`, `Client-Id`, `Authorization: Bearer <HMAC-токен>`. Токен привязан к нормализованному `Device-Id` (`:` ↔ `_`). Успех: `200 {"success":true,"text":"..."}`; ошибки: `400` (multipart/формат/пустой файл), `401`, `404` (локальный Vision выключен), `405`, `413`, `429` (превышен `vision.max_concurrency`), `502`/`504` (ошибка/таймаут VLM). Вызов VLM идёт через `netguard` (`Proxy: nil`, anti-SSRF, запрет cross-origin редиректов); фото, вопрос, ответ и токены не логируются.
+- **Device media:** `POST /xiaozhi/device-media/upload/<64 hex>.jpg` принимает одноразовый JPEG для `self.screen.snapshot` (слот живёт `60s`, всего до 16 слотов / 16 МиБ, один файл ≤ 2 МиБ). `GET|HEAD /xiaozhi/device-media/preview/<64 hex>.<ext>` отдаёт временное изображение для `self.screen.preview_image` с точным `Content-Length` (явный, не chunked) и `Cache-Control: no-store`.
+- **Привилегированные user-only инструменты:** `self.get_system_info`, `self.reboot`, `self.upgrade_firmware`, `self.screen.get_info`, `self.screen.snapshot`, `self.screen.preview_image`, `self.assets.set_download_url` и кастомные user-only инструменты доступны только через Admin API/UI (см. `docs/ADMIN_API.md`) и никогда не попадают в голосовой каталог LLM.

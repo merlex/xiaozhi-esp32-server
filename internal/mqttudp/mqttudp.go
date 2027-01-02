@@ -22,9 +22,12 @@ import (
 	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/auth"
+	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/mcp"
 	"github.com/merlex/xiaozhi-esp32-server/internal/mqttbroker"
 	"github.com/merlex/xiaozhi-esp32-server/internal/protocol"
 	"github.com/merlex/xiaozhi-esp32-server/internal/session"
+	"github.com/merlex/xiaozhi-esp32-server/internal/sessionreg"
 )
 
 const publishTopic = "device-server"
@@ -44,6 +47,14 @@ type Service struct {
 	mu       sync.Mutex
 	entries  map[uint32]*entry
 	byClient map[string]*entry
+
+	mcpMu      sync.Mutex
+	mcpClients map[string]*mcpClientEntry
+}
+
+type mcpClientEntry struct {
+	client *mqttbroker.Client
+	dc     *mcp.DeviceClient
 }
 
 // New creates the service.
@@ -51,7 +62,11 @@ func New(prov *xruntime.Provider, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Service{prov: prov, logger: logger, entries: map[uint32]*entry{}, byClient: map[string]*entry{}}
+	return &Service{
+		prov: prov, logger: logger,
+		entries: map[uint32]*entry{}, byClient: map[string]*entry{},
+		mcpClients: map[string]*mcpClientEntry{},
+	}
 }
 
 // Start binds MQTT and UDP listeners and starts serving.
@@ -103,6 +118,18 @@ func (s *Service) Close() {
 	for _, e := range list {
 		e.close("shutdown")
 	}
+	s.mcpMu.Lock()
+	mcpList := make([]*mcp.DeviceClient, 0, len(s.mcpClients))
+	for k, c := range s.mcpClients {
+		if c != nil && c.dc != nil {
+			mcpList = append(mcpList, c.dc)
+		}
+		delete(s.mcpClients, k)
+	}
+	s.mcpMu.Unlock()
+	for _, dc := range mcpList {
+		dc.Close()
+	}
 	if s.broker != nil {
 		_ = s.broker.Close()
 	}
@@ -147,9 +174,122 @@ func (s *Service) authenticate(clientID, username, password, remoteAddr string) 
 
 func (s *Service) onConnect(c *mqttbroker.Client) {
 	s.logger.Info("mqtt client connected", "client_id", c.ClientID(), "device_id", c.DeviceID(), "remote", c.RemoteAddr())
-	if deps := s.prov.Get(); deps != nil && deps.Devices != nil {
+	deps, release := s.prov.Acquire()
+	if deps == nil {
+		return
+	}
+	defer release()
+	if deps.Devices != nil {
 		deps.Devices.ObserveMQTTOnline(c.DeviceID(), c.RemoteAddr())
 	}
+	if deps.Cfg == nil || !deps.Cfg.MCP.Device.Enabled || strings.TrimSpace(c.DeviceID()) == "" {
+		return
+	}
+	deviceID := c.DeviceID()
+	timeout := deps.Cfg.MCP.Device.Timeout.D()
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	opts := []mcp.DeviceOption{
+		mcp.WithCameraTimeoutFunc(func() time.Duration {
+			d := s.prov.Get()
+			if d == nil || d.Cfg == nil {
+				return 10 * time.Second
+			}
+			return mqttCameraTimeout(d.Cfg)
+		}),
+		mcp.WithVisionProvider(func(ttl time.Duration) (string, string, time.Time, error) {
+			d, release := s.prov.Acquire()
+			if d == nil || d.Vision == nil {
+				if release != nil {
+					release()
+				}
+				return "", "", time.Time{}, errors.New("vision unavailable")
+			}
+			defer release()
+			return d.Vision.Credentials(deviceID, "", "mqtt", ttl)
+		}),
+	}
+	client := c
+	dc := mcp.NewDeviceClient("", func(m protocol.MCPMessage) error {
+		b, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		return client.Publish("devices/p2p/"+client.MacSafe(), b)
+	}, timeout, s.logger, opts...)
+	key := sessionreg.NormalizeDeviceID(deviceID)
+	s.mcpMu.Lock()
+	old := s.mcpClients[key]
+	s.mcpClients[key] = &mcpClientEntry{client: c, dc: dc}
+	s.mcpMu.Unlock()
+	if old != nil && old.dc != nil {
+		old.dc.Close()
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		wctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if err := dc.Warmup(wctx); err != nil {
+			if ctx.Err() == nil {
+				s.logger.Warn("mqtt device mcp warmup failed", "device_id", deviceID, "err", err)
+			}
+			return
+		}
+		version, visionCapable := dc.ProtocolInfo()
+		if d := s.prov.Get(); d != nil && d.Devices != nil {
+			d.Devices.ObserveMCPInfo(deviceID, version, visionCapable)
+		}
+	}()
+}
+
+func mqttCameraTimeout(cfg *config.Config) time.Duration {
+	timeout := cfg.MCP.ToolTimeout.D()
+	if v := cfg.MCP.Device.Timeout.D(); v > timeout {
+		timeout = v
+	}
+	if v := cfg.Vision.Timeout.D() + 10*time.Second; v > timeout {
+		timeout = v
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	return timeout
+}
+
+// MCPClient returns the connection-level device MCP client for an MQTT device.
+func (s *Service) MCPClient(deviceID string) *mcp.DeviceClient {
+	if s == nil {
+		return nil
+	}
+	if deps := s.prov.Get(); deps == nil || deps.Cfg == nil || !deps.Cfg.MCP.Device.Enabled {
+		return nil
+	}
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+	entry := s.mcpClients[sessionreg.NormalizeDeviceID(deviceID)]
+	if entry == nil || entry.client == nil {
+		return nil
+	}
+	if !entry.client.IsSubscribed("devices/p2p/" + entry.client.MacSafe()) {
+		return nil
+	}
+	return entry.dc
+}
+
+func (s *Service) mcpClientForClient(c *mqttbroker.Client) *mcp.DeviceClient {
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+	entry := s.mcpClients[sessionreg.NormalizeDeviceID(c.DeviceID())]
+	if entry == nil || entry.client != c {
+		return nil
+	}
+	return entry.dc
 }
 
 func (s *Service) onSubscribe(c *mqttbroker.Client, topic string) {
@@ -222,6 +362,17 @@ func (s *Service) onDisconnect(c *mqttbroker.Client) {
 	if e != nil && e.client == c {
 		e.close("mqtt disconnect")
 	}
+	key := sessionreg.NormalizeDeviceID(c.DeviceID())
+	var dc *mcp.DeviceClient
+	s.mcpMu.Lock()
+	if entry := s.mcpClients[key]; entry != nil && entry.client == c {
+		dc = entry.dc
+		delete(s.mcpClients, key)
+	}
+	s.mcpMu.Unlock()
+	if dc != nil {
+		dc.Close()
+	}
 }
 
 func (s *Service) onPublish(c *mqttbroker.Client, _ string, payload []byte) {
@@ -240,6 +391,15 @@ func (s *Service) onPublish(c *mqttbroker.Client, _ string, payload []byte) {
 	e := s.byClient[c.ClientID()]
 	s.mu.Unlock()
 	if e == nil {
+		if head.Type == "mcp" {
+			if dc := s.mcpClientForClient(c); dc != nil {
+				var m protocol.MCPMessage
+				if err := json.Unmarshal(payload, &m); err == nil {
+					dc.HandlePayload(m.Payload)
+					return
+				}
+			}
+		}
 		s.logger.Debug("mqtt message without session", "client_id", c.ClientID(), "type", head.Type)
 		return
 	}
@@ -287,9 +447,15 @@ func (s *Service) handleHello(c *mqttbroker.Client, raw []byte) {
 		return
 	}
 
-	// Supersede any existing session of this client.
+	// Supersede any existing session of this client. A repeated hello on the
+	// same MQTT connection restarts only the voice session; the connection and
+	// its connection-level DeviceClient must stay alive.
 	if old := s.entryByClient(c.ClientID()); old != nil {
-		old.close("superseded")
+		if old.client == c {
+			old.closeSession("superseded")
+		} else {
+			old.close("superseded")
+		}
 	}
 
 	connID, key, err := s.allocConnection(c)
@@ -312,6 +478,10 @@ func (s *Service) handleHello(c *mqttbroker.Client, raw []byte) {
 		Key:        hex.EncodeToString(key),
 		Nonce:      protocol.NonceHex(connID),
 	}
+	var deviceMCP *mcp.DeviceClient
+	if deps.Cfg.MCP.Device.Enabled {
+		deviceMCP = s.mcpClientForClient(c)
+	}
 	opts := session.Options{
 		SessionID:      sid,
 		DeviceID:       c.DeviceID(),
@@ -319,6 +489,8 @@ func (s *Service) handleHello(c *mqttbroker.Client, raw []byte) {
 		ConfigRevision: deps.Revision,
 		Cfg:            deps.Cfg,
 		Output:         &udpOutput{e: e},
+		DeviceMCP:      deviceMCP,
+		Vision:         deps.Vision,
 		Hello: session.TransportHello{
 			Transport:      "udp",
 			UDP:            udpInfo,
@@ -447,6 +619,23 @@ func (e *entry) close(reason string) {
 	})
 }
 
+// closeSession detaches a finished voice session without closing the underlying
+// long-lived MQTT connection, so the device stays idle/available for admin MCP.
+func (e *entry) closeSession(reason string) {
+	e.closeOnce.Do(func() {
+		if e.cancel != nil {
+			e.cancel()
+		}
+		e.svc.mu.Lock()
+		delete(e.svc.entries, e.connectionID)
+		if cur := e.svc.byClient[e.client.ClientID()]; cur == e {
+			delete(e.svc.byClient, e.client.ClientID())
+		}
+		e.svc.mu.Unlock()
+		e.svc.logger.Debug("mqttudp session detached", "reason", reason, "client_id", e.client.ClientID())
+	})
+}
+
 func (e *entry) sendAudio(payload []byte, timestamp uint32) {
 	if len(payload) == 0 || len(payload) > 0xffff {
 		return
@@ -499,7 +688,7 @@ func (o *udpOutput) SendWire(_ context.Context, data []byte, timestamp uint32) e
 }
 
 func (o *udpOutput) Close() error {
-	o.e.close("session closed")
+	o.e.closeSession("session closed")
 	return nil
 }
 

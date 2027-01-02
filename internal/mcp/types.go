@@ -9,7 +9,11 @@ import (
 	"strings"
 )
 
-const ProtocolVersion = "2024-11-05"
+const (
+	ProtocolVersion       = "2024-11-05"
+	ProtocolVersionModern = "2026-07-28"
+	VisionExtension       = "me.xiaozhi/vision"
+)
 
 // RPCRequest is a JSON-RPC 2.0 request or notification.
 type RPCRequest struct {
@@ -38,23 +42,83 @@ type RPCResponse struct {
 	Error   *RPCError       `json:"error,omitempty"`
 }
 
+// ToolAnnotations carries MCP tool audience annotations.
+type ToolAnnotations struct {
+	Audience []string `json:"audience,omitempty"`
+}
+
 // ToolInfo is a single tool entry returned by MCP tools/list.
 type ToolInfo struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"inputSchema,omitempty"`
+	Name        string           `json:"name"`
+	Description string           `json:"description,omitempty"`
+	InputSchema json.RawMessage  `json:"inputSchema,omitempty"`
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
+}
+
+// IsUserOnly reports whether annotations.audience includes "user".
+func (t ToolInfo) IsUserOnly() bool {
+	if t.Annotations == nil {
+		return false
+	}
+	for _, a := range t.Annotations.Audience {
+		if strings.EqualFold(strings.TrimSpace(a), "user") {
+			return true
+		}
+	}
+	return false
 }
 
 // ToolsListResult is the response payload of tools/list.
 type ToolsListResult struct {
 	Tools      []ToolInfo `json:"tools"`
 	NextCursor string     `json:"nextCursor,omitempty"`
+	TTLMs      int        `json:"ttlMs,omitempty"`
+	CacheScope string     `json:"cacheScope,omitempty"`
+}
+
+// DiscoverCapabilities is the capabilities object returned by server/discover.
+type DiscoverCapabilities struct {
+	Tools      json.RawMessage            `json:"tools,omitempty"`
+	Extensions map[string]json.RawMessage `json:"extensions,omitempty"`
+}
+
+// DiscoverResult is the response payload of server/discover.
+type DiscoverResult struct {
+	ResultType        string               `json:"resultType,omitempty"`
+	SupportedVersions []string             `json:"supportedVersions"`
+	Capabilities      DiscoverCapabilities `json:"capabilities"`
+	TTLMs             int                  `json:"ttlMs,omitempty"`
+	CacheScope        string               `json:"cacheScope,omitempty"`
 }
 
 // ContentItem is a single content block returned by tools/call.
 type ContentItem struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	Data     string `json:"data,omitempty"`
+	Image    string `json:"image,omitempty"` // legacy wrapped ImageContent JSON string
+}
+
+// ImageData extracts mime type and base64 data for modern and legacy ImageContent.
+func (c ContentItem) ImageData() (mimeType, data string, ok bool) {
+	if c.Type != "image" {
+		return "", "", false
+	}
+	if c.MimeType != "" && c.Data != "" {
+		return c.MimeType, c.Data, true
+	}
+	if c.Image != "" {
+		var inner struct {
+			Type     string `json:"type"`
+			MimeType string `json:"mimeType"`
+			Data     string `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(c.Image), &inner); err == nil && inner.Data != "" {
+			return inner.MimeType, inner.Data, true
+		}
+	}
+	return "", "", false
 }
 
 // CallToolResult is the response payload of tools/call.
@@ -63,13 +127,23 @@ type CallToolResult struct {
 	IsError bool          `json:"isError,omitempty"`
 }
 
-// FormatText concatenates text content blocks into a single tool output string.
+// FormatText concatenates content blocks into a single tool output string.
 func (r CallToolResult) FormatText() string {
 	if len(r.Content) == 0 {
 		return ""
 	}
 	parts := make([]string, 0, len(r.Content))
 	for _, c := range r.Content {
+		if c.Type == "image" {
+			if mime, data, ok := c.ImageData(); ok {
+				parts = append(parts, "data:"+mime+";base64,"+data)
+			} else if c.Image != "" {
+				parts = append(parts, c.Image)
+			} else if c.Text != "" {
+				parts = append(parts, c.Text)
+			}
+			continue
+		}
 		if c.Text != "" {
 			parts = append(parts, c.Text)
 		}

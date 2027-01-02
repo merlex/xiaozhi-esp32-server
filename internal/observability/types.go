@@ -22,7 +22,7 @@ type Event struct {
 	EventID    string    `json:"event_id"`
 	TS         time.Time `json:"ts"`
 	Level      string    `json:"level"` // info | warn | error
-	Kind       string    `json:"kind"`  // session_connect | session_disconnect | turn_start | turn_finish | turn_abort | stage_error | tool_call | radio_start | radio_stop | radio_error | config_change | device_command | wake_word
+	Kind       string    `json:"kind"`  // session_connect | session_disconnect | turn_start | turn_finish | turn_abort | stage_error | tool_call | vision_explain | radio_start | radio_stop | radio_error | config_change | device_command | wake_word
 	DeviceID   string    `json:"device_id,omitempty"`
 	SessionID  string    `json:"session_id,omitempty"`
 	TurnID     uint64    `json:"turn_id,omitempty"`
@@ -240,7 +240,7 @@ type StatsResponse struct {
 
 func normalizeStage(s string) string {
 	switch s {
-	case "asr", "llm", "tts", "tool", "media", "config", "transport", "first_audio", "turn_total", "tool_call", "media_stream":
+	case "asr", "llm", "tts", "tool", "vision", "media", "config", "transport", "first_audio", "turn_total", "tool_call", "media_stream":
 		return s
 	default:
 		if s == "" {

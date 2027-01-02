@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -152,6 +153,55 @@ func (f *fakeBackend) TestMCPTool(_ context.Context, name string, _ json.RawMess
 		return map[string]any{"ok": false, "error": "not found"}, http.StatusNotFound
 	}
 }
+func (f *fakeBackend) DeviceMCPTools(_ context.Context, deviceID string) (any, int) {
+	if deviceID == "dev1" {
+		return map[string]any{
+			"ok":                   true,
+			"transport":            "websocket",
+			"protocol_version":     "2026-07-28",
+			"vision_capable":       true,
+			"allow_firmware_tools": false,
+			"tools":                []map[string]any{{"name": "self.get_system_info", "user_only": true, "risk": "safe", "enabled": true}},
+		}, http.StatusOK
+	}
+	return map[string]any{"ok": false, "error": "offline"}, http.StatusNotFound
+}
+func (f *fakeBackend) CallDeviceMCPTool(_ context.Context, deviceID, reqHost string, body []byte) (any, int) {
+	f.mu.Lock()
+	f.lastCmdID = deviceID
+	f.lastCmdAction = "mcp/call"
+	f.lastCmdHost = reqHost
+	f.lastCmdBody = string(body)
+	f.mu.Unlock()
+	if deviceID != "dev1" {
+		return map[string]any{"ok": false, "error": "offline"}, http.StatusNotFound
+	}
+	return map[string]any{"ok": true, "transport": "websocket", "content": "true", "is_error": false}, http.StatusOK
+}
+func (f *fakeBackend) DeviceMCPSnapshot(_ context.Context, deviceID, reqHost string, body []byte) (any, int) {
+	f.mu.Lock()
+	f.lastCmdID = deviceID
+	f.lastCmdAction = "mcp/snapshot"
+	f.lastCmdHost = reqHost
+	f.lastCmdBody = string(body)
+	f.mu.Unlock()
+	if deviceID != "dev1" {
+		return map[string]any{"ok": false, "error": "offline"}, http.StatusNotFound
+	}
+	return map[string]any{"ok": true, "transport": "websocket", "content_type": "image/jpeg", "bytes": 3, "data_base64": "/9j/"}, http.StatusOK
+}
+func (f *fakeBackend) DeviceMCPPreview(_ context.Context, deviceID, reqHost, contentType string, body []byte) (any, int) {
+	f.mu.Lock()
+	f.lastCmdID = deviceID
+	f.lastCmdAction = "mcp/preview"
+	f.lastCmdHost = reqHost
+	f.lastCmdBody = string(body)
+	f.mu.Unlock()
+	if deviceID != "dev1" {
+		return map[string]any{"ok": false, "error": "offline"}, http.StatusNotFound
+	}
+	return map[string]any{"ok": true, "transport": "websocket", "bytes": len(body)}, http.StatusOK
+}
 func (f *fakeBackend) Reload() error {
 	f.reloads++
 	return f.reloadErr
@@ -166,6 +216,79 @@ func newAdminServer(t *testing.T, token string) (*httptest.Server, *fakeBackend)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv, b
+}
+
+func TestAdminDeviceMCPRoutes(t *testing.T) {
+	srv, b := newAdminServer(t, "secret-token")
+	auth := func(method, path, ct string, body io.Reader) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer secret-token")
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	resp := auth(http.MethodGet, "/admin/api/devices/dev1/mcp/tools", "", nil)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"self.get_system_info"`) {
+		t.Fatalf("GET mcp/tools = %d %s", resp.StatusCode, raw)
+	}
+	if resp := auth(http.MethodPost, "/admin/api/devices/dev1/mcp/tools", "", nil); resp.StatusCode != http.StatusMethodNotAllowed {
+		resp.Body.Close()
+		t.Fatalf("POST mcp/tools = %d", resp.StatusCode)
+	}
+	jsonReq := func(method, path string, body any) (int, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rdr = bytes.NewReader(b)
+		}
+		resp := auth(method, path, "application/json", rdr)
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+	code, raw := jsonReq(http.MethodPost, "/admin/api/devices/dev1/mcp/call", map[string]any{"name": "self.reboot"})
+	if code != http.StatusOK || !strings.Contains(string(raw), `"ok":true`) {
+		t.Fatalf("mcp/call = %d %s", code, raw)
+	}
+	b.mu.Lock()
+	gotAction, gotBody := b.lastCmdAction, b.lastCmdBody
+	b.mu.Unlock()
+	if gotAction != "mcp/call" || !strings.Contains(gotBody, "self.reboot") {
+		t.Fatalf("backend call not invoked: action=%q body=%q", gotAction, gotBody)
+	}
+	code, raw = jsonReq(http.MethodPost, "/admin/api/devices/dev1/mcp/snapshot", map[string]any{"quality": 80})
+	if code != http.StatusOK || !strings.Contains(string(raw), `"data_base64"`) {
+		t.Fatalf("mcp/snapshot = %d %s", code, raw)
+	}
+	big := map[string]any{"quality": 80, "padding": strings.Repeat("x", 5*1024)}
+	code, _ = jsonReq(http.MethodPost, "/admin/api/devices/dev1/mcp/snapshot", big)
+	if code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized snapshot body = %d", code)
+	}
+	code, raw = jsonReq(http.MethodPost, "/admin/api/devices/dev1/mcp/preview", map[string]any{"url": "https://example.com/a.png"})
+	if code != http.StatusOK {
+		t.Fatalf("mcp/preview = %d %s", code, raw)
+	}
+	code, raw = jsonReq(http.MethodGet, "/admin/api/devices/dev2/mcp/tools", nil)
+	if code != http.StatusNotFound || !strings.Contains(string(raw), "offline") {
+		t.Fatalf("offline mcp/tools = %d %s", code, raw)
+	}
 }
 
 func TestAdminShellAndAuth(t *testing.T) {

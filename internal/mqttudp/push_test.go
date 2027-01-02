@@ -17,6 +17,7 @@ import (
 
 func TestPickSubscribedClientMultipleClients(t *testing.T) {
 	cfg := config.Default()
+	cfg.MCP.Device.Enabled = false
 	cfg.MQTTUDP.Enabled = true
 	cfg.MQTTUDP.MQTTListen = "127.0.0.1:0"
 	cfg.MQTTUDP.UDPListen = "127.0.0.1:0"

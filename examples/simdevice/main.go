@@ -223,7 +223,10 @@ func handleMockDeviceMCP(sessionID string, payload json.RawMessage) *protocol.MC
 		return nil
 	}
 	var result any
+	var rpcErr map[string]any
 	switch req.Method {
+	case "server/discover":
+		rpcErr = map[string]any{"code": -32601, "message": "Method not implemented"}
 	case "initialize":
 		result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{}}
 	case "tools/list":
@@ -246,11 +249,16 @@ func handleMockDeviceMCP(sessionID string, payload json.RawMessage) *protocol.MC
 	default:
 		return nil
 	}
-	raw, _ := json.Marshal(map[string]any{
+	inner := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      req.ID,
-		"result":  result,
-	})
+	}
+	if rpcErr != nil {
+		inner["error"] = rpcErr
+	} else {
+		inner["result"] = result
+	}
+	raw, _ := json.Marshal(inner)
 	return &protocol.MCPMessage{Type: "mcp", SessionID: sessionID, Payload: raw}
 }
 

@@ -199,6 +199,8 @@ func computeRevision(baseRaw, ovRaw []byte, envLocked map[string]bool, cfg *conf
 			h.Write([]byte(cfg.ASR.OpenAIHTTP.Language))
 		case "llm.openai.api_key":
 			h.Write([]byte(cfg.LLM.OpenAI.APIKey))
+		case "vision.openai.api_key":
+			h.Write([]byte(cfg.Vision.OpenAI.APIKey))
 		case "tts.openai.api_key":
 			h.Write([]byte(cfg.TTS.OpenAI.APIKey))
 		case "mqttudp.signature_key":
@@ -244,6 +246,24 @@ func buildProvenance(def, base, eff *config.Config, overlaid, envLocked map[stri
 	add("mcp.confirm_tools", "new_sessions", false, false, len(base.MCP.ConfirmTools) == len(def.MCP.ConfirmTools))
 	add("mcp.device.enabled", "new_sessions", false, false, base.MCP.Device.Enabled == def.MCP.Device.Enabled)
 	add("mcp.device.timeout", "new_sessions", false, false, base.MCP.Device.Timeout == def.MCP.Device.Timeout)
+	add("mcp.device.allow_firmware_tools", "new_sessions", false, false, base.MCP.Device.AllowFirmwareTools == def.MCP.Device.AllowFirmwareTools)
+	add("vision.enabled", "new_sessions", false, false, base.Vision.Enabled == def.Vision.Enabled)
+	add("vision.provider", "new_sessions", false, false, base.Vision.Provider == def.Vision.Provider)
+	add("vision.public_url", "new_sessions", false, false, base.Vision.PublicURL == def.Vision.PublicURL)
+	add("vision.external_url", "new_sessions", false, false, base.Vision.ExternalURL == def.Vision.ExternalURL)
+	add("vision.external_token", "new_sessions", true, eff.Vision.ExternalToken != "", base.Vision.ExternalToken == def.Vision.ExternalToken)
+	add("vision.max_image_bytes", "new_sessions", false, false, base.Vision.MaxImageBytes == def.Vision.MaxImageBytes)
+	add("vision.max_concurrency", "new_sessions", false, false, base.Vision.MaxConcurrency == def.Vision.MaxConcurrency)
+	add("vision.timeout", "new_sessions", false, false, base.Vision.Timeout == def.Vision.Timeout)
+	add("vision.system_prompt", "new_sessions", false, false, base.Vision.SystemPrompt == def.Vision.SystemPrompt)
+	add("vision.allow_private_endpoints", "new_sessions", false, false, base.Vision.AllowPrivateEndpoints == def.Vision.AllowPrivateEndpoints)
+	add("vision.allowed_private_hosts", "new_sessions", false, false, len(base.Vision.AllowedPrivateHosts) == len(def.Vision.AllowedPrivateHosts))
+	add("vision.openai.base_url", "new_sessions", false, false, base.Vision.OpenAI.BaseURL == def.Vision.OpenAI.BaseURL)
+	add("vision.openai.api_key", "new_sessions", true, eff.Vision.OpenAI.APIKey != "", base.Vision.OpenAI.APIKey == def.Vision.OpenAI.APIKey)
+	add("vision.openai.model", "new_sessions", false, false, base.Vision.OpenAI.Model == def.Vision.OpenAI.Model)
+	add("vision.openai.max_tokens", "new_sessions", false, false, base.Vision.OpenAI.MaxTokens == def.Vision.OpenAI.MaxTokens)
+	add("vision.openai.temperature", "new_sessions", false, false, base.Vision.OpenAI.Temperature == def.Vision.OpenAI.Temperature)
+	add("vision.openai.extra_headers", "new_sessions", false, false, len(base.Vision.OpenAI.ExtraHeaders) == len(def.Vision.OpenAI.ExtraHeaders))
 	add("mcp.allow_private_endpoints", "new_sessions", false, false, base.MCP.AllowPrivateEndpoints == def.MCP.AllowPrivateEndpoints)
 	add("tools.weather.default_city", "new_sessions", false, false, base.Tools.Weather.DefaultCity == def.Tools.Weather.DefaultCity)
 	add("tools.news.feeds", "new_sessions", false, false, len(base.Tools.News.Feeds) == len(def.Tools.News.Feeds))

@@ -20,10 +20,13 @@ type AudioMeta struct {
 
 // CapabilitiesMeta stores observed device feature flags.
 type CapabilitiesMeta struct {
-	AEC       bool `json:"aec"`
-	MCP       bool `json:"mcp"`
-	UDPProbe  bool `json:"udp_probe"`
-	GlyphPush bool `json:"glyph_push,omitempty"`
+	AEC                bool   `json:"aec"`
+	MCP                bool   `json:"mcp"`
+	MCP20260728        bool   `json:"mcp_20260728,omitempty"`
+	MCPProtocolVersion string `json:"mcp_protocol_version,omitempty"`
+	VisionCapable      bool   `json:"vision_capable,omitempty"`
+	UDPProbe           bool   `json:"udp_probe"`
+	GlyphPush          bool   `json:"glyph_push,omitempty"`
 }
 
 // TextFontMeta stores the device's built-in font parameters reported in hello.text_font.
@@ -326,6 +329,7 @@ type HelloPatch struct {
 	Audio             *AudioMeta
 	AEC               *bool
 	MCP               *bool
+	MCP20260728       *bool
 	UDPProbe          *bool
 	GlyphPush         *bool
 	TextFont          *TextFontMeta
@@ -384,7 +388,7 @@ func (r *Registry) ObserveHelloPatch(deviceID string, patch HelloPatch) {
 			updatedMeta = true
 		}
 	}
-	if patch.AEC != nil || patch.MCP != nil || patch.UDPProbe != nil || patch.GlyphPush != nil {
+	if patch.AEC != nil || patch.MCP != nil || patch.MCP20260728 != nil || patch.UDPProbe != nil || patch.GlyphPush != nil {
 		if info.Capabilities == nil {
 			info.Capabilities = &CapabilitiesMeta{}
 		}
@@ -394,6 +398,10 @@ func (r *Registry) ObserveHelloPatch(deviceID string, patch HelloPatch) {
 		}
 		if patch.MCP != nil {
 			info.Capabilities.MCP = *patch.MCP
+			updatedMeta = true
+		}
+		if patch.MCP20260728 != nil {
+			info.Capabilities.MCP20260728 = *patch.MCP20260728
 			updatedMeta = true
 		}
 		if patch.UDPProbe != nil {
@@ -416,6 +424,37 @@ func (r *Registry) ObserveHelloPatch(deviceID string, patch HelloPatch) {
 	if updatedMeta {
 		info.HelloUpdatedAt = now
 	}
+	r.dirty = true
+	r.scheduleFlushLocked(true)
+}
+
+// ObserveMCPInfo records the negotiated MCP protocol revision and whether the
+// device advertised the vision capability during discovery.
+func (r *Registry) ObserveMCPInfo(deviceID, protocolVersion string, visionCapable bool) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return
+	}
+	now := time.Now().UnixMilli()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info := r.ensureLocked(deviceID)
+	if info.Capabilities == nil {
+		info.Capabilities = &CapabilitiesMeta{}
+	}
+	changed := false
+	if pv := strings.TrimSpace(protocolVersion); pv != "" && info.Capabilities.MCPProtocolVersion != pv {
+		info.Capabilities.MCPProtocolVersion = pv
+		changed = true
+	}
+	if info.Capabilities.VisionCapable != visionCapable {
+		info.Capabilities.VisionCapable = visionCapable
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	info.HelloUpdatedAt = now
 	r.dirty = true
 	r.scheduleFlushLocked(true)
 }

@@ -152,6 +152,8 @@ func (a *App) PatchSettings(_ context.Context, body []byte) (any, int) {
 		mergedCfg, a.logger, a.history, a.devices, a.sessions, a.metrics,
 		xruntime.WithObservability(a.obs),
 		xruntime.WithToolProviders(builtin.NewProvider(mergedCfg)),
+		xruntime.WithVisionTokens(a.visionTokens),
+		xruntime.WithHTTPAddr(a.HTTPAddr),
 	)
 	if err != nil {
 		a.logger.Warn("settings prepare failed", "err", err)

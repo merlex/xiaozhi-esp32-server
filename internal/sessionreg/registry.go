@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/merlex/xiaozhi-esp32-server/internal/mcp"
 )
 
 // NormalizeDeviceID canonicalizes device IDs across WS (":") and MQTT ("_") transports.
@@ -27,17 +29,19 @@ type Info struct {
 
 // Registry tracks live sessions for the admin API.
 type Registry struct {
-	mu      sync.Mutex
-	m       map[string]*Info
-	closers map[string]func()
-	senders map[string]func(context.Context, any) error
+	mu         sync.Mutex
+	m          map[string]*Info
+	closers    map[string]func()
+	senders    map[string]func(context.Context, any) error
+	mcpClients map[string]*mcp.DeviceClient
 }
 
 func New() *Registry {
 	return &Registry{
-		m:       map[string]*Info{},
-		closers: map[string]func(){},
-		senders: map[string]func(context.Context, any) error{},
+		m:          map[string]*Info{},
+		closers:    map[string]func(){},
+		senders:    map[string]func(context.Context, any) error{},
+		mcpClients: map[string]*mcp.DeviceClient{},
 	}
 }
 
@@ -76,6 +80,41 @@ func (r *Registry) SetSender(sid string, fn func(context.Context, any) error) {
 		r.senders[sid] = fn
 	}
 	r.mu.Unlock()
+}
+
+// SetMCPClient registers a device MCP client owned by an active session.
+func (r *Registry) SetMCPClient(sid string, c *mcp.DeviceClient) {
+	if c == nil {
+		return
+	}
+	r.mu.Lock()
+	if _, ok := r.m[sid]; ok {
+		r.mcpClients[sid] = c
+	}
+	r.mu.Unlock()
+}
+
+// MCPClientForDevice returns a live session-owned device MCP client for deviceID.
+func (r *Registry) MCPClientForDevice(deviceID string) *mcp.DeviceClient {
+	norm := NormalizeDeviceID(deviceID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var best *mcp.DeviceClient
+	var bestSince time.Time
+	for sid, info := range r.m {
+		if NormalizeDeviceID(info.DeviceID) != norm {
+			continue
+		}
+		c := r.mcpClients[sid]
+		if c == nil {
+			continue
+		}
+		if best == nil || info.Since.After(bestSince) {
+			best = c
+			bestSince = info.Since
+		}
+	}
+	return best
 }
 
 // HasSender reports whether deviceID has at least one active session with a control sender.
@@ -164,6 +203,7 @@ func (r *Registry) Remove(sid string) {
 	delete(r.m, sid)
 	delete(r.closers, sid)
 	delete(r.senders, sid)
+	delete(r.mcpClients, sid)
 	r.mu.Unlock()
 }
 
