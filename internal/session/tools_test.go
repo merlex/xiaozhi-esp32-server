@@ -300,7 +300,7 @@ func TestConfirmAcceptAndRejectMixedRoundWithRadio(t *testing.T) {
 				c.MCP.Enabled = true
 				c.MCP.ConfirmTimeout = config.Duration(10 * time.Second)
 			})
-			env.sess.opts.MediaStreamFn = func(ctx context.Context, req media.PlaybackRequest, onFrame func([]int16) bool) error {
+			env.sess.opts.MediaStreamFn = func(ctx context.Context, req media.PlaybackRequest, _, _ int, onFrame func([]int16) bool) error {
 				streamStarted.Add(1)
 				onFrame(make([]int16, protocol.SamplesPerFrame))
 				return nil
@@ -480,7 +480,7 @@ func TestRadioKeepsSessionAlivePastIdleTimeoutAndNoZeroTickerPanic(t *testing.T)
 		c.Chat.IdleTimeout = config.Duration(180 * time.Millisecond)
 		c.Chat.LLMTimeout = config.Duration(100 * time.Millisecond)
 	})
-	env.sess.opts.MediaStreamFn = func(ctx context.Context, _ media.PlaybackRequest, onFrame func([]int16) bool) error {
+	env.sess.opts.MediaStreamFn = func(ctx context.Context, _ media.PlaybackRequest, _, _ int, onFrame func([]int16) bool) error {
 		// Longer than BOTH idle_timeout (180ms) and llm_timeout (100ms).
 		for i := 0; i < 6; i++ {
 			select {
@@ -1000,7 +1000,7 @@ func TestHallucinatedRadioClaimRetriesAndExecutesTool(t *testing.T) {
 		},
 	}
 	env := newToolTestEnv(t, prov, nil)
-	env.sess.opts.MediaStreamFn = func(ctx context.Context, _ media.PlaybackRequest, onFrame func([]int16) bool) error {
+	env.sess.opts.MediaStreamFn = func(ctx context.Context, _ media.PlaybackRequest, _, _ int, onFrame func([]int16) bool) error {
 		streamStarted.Add(1)
 		_ = onFrame(make([]int16, protocol.SamplesPerFrame))
 		return nil

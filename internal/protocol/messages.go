@@ -35,6 +35,20 @@ func DefaultAudioParams(format string) *AudioParams {
 	return &AudioParams{Format: format, SampleRate: SampleRate, Channels: Channels, FrameDuration: FrameDurationMS}
 }
 
+// AudioParamsFor builds negotiated audio parameters for the given format/rate/frame duration.
+func AudioParamsFor(format string, sampleRate, frameDurMS int) *AudioParams {
+	return &AudioParams{Format: format, SampleRate: sampleRate, Channels: Channels, FrameDuration: frameDurMS}
+}
+
+// ValidWSVersion reports whether v is a supported WebSocket protocol version (1|2|3).
+func ValidWSVersion(v int) bool { return v == 1 || v == 2 || v == 3 }
+
+// ValidSampleRate reports whether rate is a supported output sample rate (16000|24000).
+func ValidSampleRate(rate int) bool { return rate == 16000 || rate == 24000 }
+
+// ValidFrameDuration reports whether ms is a supported output frame duration (20|40|60).
+func ValidFrameDuration(ms int) bool { return ms == 20 || ms == 40 || ms == 60 }
+
 // UDPInfo is the udp block of the MQTT hello reply.
 type UDPInfo struct {
 	Server     string `json:"server"`

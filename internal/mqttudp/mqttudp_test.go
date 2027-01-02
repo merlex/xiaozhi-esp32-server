@@ -332,6 +332,7 @@ func TestMQTTUDPFullFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotAudio := 0
+	var prevReplyTS uint32
 	buf := make([]byte, 4096)
 	deadline := time.Now().Add(4 * time.Second)
 	for gotAudio < 2 && time.Now().Before(deadline) {
@@ -350,6 +351,13 @@ func TestMQTTUDPFullFlow(t *testing.T) {
 		if n != protocol.UDPHeaderSize+int(hdr.PayloadLen) {
 			t.Fatalf("datagram length %d != 16 + %d", n, hdr.PayloadLen)
 		}
+		if hdr.Timestamp == 0 {
+			t.Fatal("udp reply timestamp must be non-zero")
+		}
+		if prevReplyTS != 0 && int32(hdr.Timestamp-prevReplyTS) <= 0 {
+			t.Fatalf("udp reply timestamp not monotonic: %d -> %d", prevReplyTS, hdr.Timestamp)
+		}
+		prevReplyTS = hdr.Timestamp
 		plain := encryptCTR(key, buf[:16], buf[16:n])
 		pcm, err := dec.Decode(plain)
 		if err != nil || len(pcm) != 960 {

@@ -462,3 +462,50 @@ func TestRevisionChangesOnExternalYAMLUpdate(t *testing.T) {
 		t.Fatal("expected revision to detect external base YAML edit")
 	}
 }
+
+func TestProvenanceIncludesAudioAndWSProtocolFields(t *testing.T) {
+	basePath, _ := setupBase(t, `
+server:
+  ws_protocol_version: 2
+audio:
+  output_sample_rate: 24000
+  frame_duration_ms: 40
+  opus_bitrate: 32000
+  aec:
+    enabled: true
+    filter_length_ms: 256
+    step_size: 0.5
+    suppress_db: 20
+`)
+	loaded, err := Load(basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.Provenance["server.ws_protocol_version"]; got.Origin != "yaml" || got.Applicability != "new_sessions" {
+		t.Fatalf("server.ws_protocol_version provenance=%+v", got)
+	}
+	for _, k := range []string{
+		"audio.output_sample_rate", "audio.frame_duration_ms", "audio.opus_bitrate",
+		"audio.aec.enabled", "audio.aec.filter_length_ms", "audio.aec.step_size", "audio.aec.suppress_db",
+	} {
+		got, ok := loaded.Provenance[k]
+		if !ok {
+			t.Fatalf("missing provenance for %s", k)
+		}
+		if got.Origin != "yaml" || got.Applicability != "new_sessions" {
+			t.Fatalf("%s provenance=%+v", k, got)
+		}
+	}
+	// Defaults still have default origin.
+	base2, _ := setupBase(t, "")
+	loaded2, err := Load(base2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded2.Provenance["server.ws_protocol_version"]; got.Origin != "default" {
+		t.Fatalf("default ws protocol provenance=%+v", got)
+	}
+	if got := loaded2.Provenance["audio.output_sample_rate"]; got.Origin != "default" {
+		t.Fatalf("default audio provenance=%+v", got)
+	}
+}

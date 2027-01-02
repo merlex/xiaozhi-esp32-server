@@ -15,6 +15,7 @@ cmd/xiaozhi-go ── internal/app
         ▼                                               ▼
   internal/session (на сессию)                 провайдеры (stateless)
     ├── internal/audio (pion/opus, PCM, resample)  ├── internal/asr (openai_http, funasr_ws)
+    ├── internal/aec (RefBuffer + pure-Go PBFDAF/MDF, FFT, 64-sample blocks)
     ├── internal/vad (energy)                      ├── internal/llm (OpenAI-compatible SSE)
     ├── internal/dialog (splitter, JSONL)          └── internal/tts (edge, openai)
     └── internal/protocol
@@ -22,13 +23,13 @@ cmd/xiaozhi-go ── internal/app
 
 ## Жизненный цикл сессии
 
-- **WebSocket:** `internal/server/ws.go` принимает `/xiaozhi/v1/`, проверяет auth (HMAC-токен/whitelist), создаёт `session.Session` + `wsOutput`. Read-loop запускает `sess.EnqueueJSON/EnqueueAudio`; `session.Run(ctx)` крутит событийный цикл.
-- **MQTT+UDP:** `internal/mqttudp` поднимает встроенный MQTT-брокер (`internal/mqttbroker`) и UDP-сокет. На `hello` (version 3, валидные `features`) создаёт `connectionId`/`key`/`nonce`, регистрирует `entry` в картах `entries` (по `connectionId`) и `byClient`, создаёт сессию с `udpOutput`, затем передаёт `hello` в сессию. UDP-датаграммы расшифровываются и попадают в `sess.EnqueueAudio`; исходящее аудио шифруется и уходит на зафиксированный адрес устройства.
+- **WebSocket:** `internal/server/ws.go` принимает `/xiaozhi/v1/`, проверяет auth (HMAC-токен/whitelist) и `Protocol-Version` (1/2/3), создаёт `session.Session` + `wsOutput`. Read-loop разбирает `BinaryProtocol2/3` по согласованной версии и вызывает `sess.EnqueueJSON/EnqueueAudioPacket`; `session.Run(ctx)` крутит событийный цикл. `wsOutput.SendWire` оборачивает исходящие кадры в v2/v3; `SetWSVersion` вызывается из `handleHello` до ответного `hello`.
+- **MQTT+UDP:** `internal/mqttudp` поднимает встроенный MQTT-брокер (`internal/mqttbroker`) и UDP-сокет. На `hello` (version 3, валидные `features`) создаёт `connectionId`/`key`/`nonce`, регистрирует `entry` в картах `entries` (по `connectionId`) и `byClient`, создаёт сессию с `udpOutput`, затем передаёт `hello` в сессию. UDP-датаграммы расшифровываются и попадают в `sess.EnqueueAudioPacket(plain, hdr.Timestamp)`; исходящее аудио шифруется с timestamp из сессии и уходит на зафиксированный адрес устройства.
 - Оба транспорта сходятся в один и тот же `session.Session` и голосовой конвейер; различаются только `Output` (JSON/бинарные кадры) и wire-кодек (WS: `opus`/`pcm`; MQTT+UDP: только `opus`).
 
 ## Поток реплики
 
-1. Аудио-кадры → decode (Opus) / raw PCM → `processPCM`.
+1. Аудио-кадры → decode (Opus) / raw PCM → при активном серверном AEC (realtime + `features.aec` + timestamp) `RefBuffer.LookupInto` + `aec.Processor.ProcessInPlace` (промах/разрыв → `ResetFarEnd`) → `processPCM` (пороги VAD и `preRoll` в сэмплах).
 2. VAD (auto/realtime) или `listen stop` (manual) → `finishUtterance` → `startASR` (горутина, `asr_timeout`).
 3. `evASRResult` → `handleUserText`:
    - если активна реплика и `barge_in=asr` и режим != `manual` → `abortCurrent()` затем `startTurn`;
@@ -36,10 +37,10 @@ cmd/xiaozhi-go ── internal/app
 4. `startTurn`: `nextTurnID++`, `currentTurnID=turnID`, `turnCtx=WithCancel(connCtx)`, запись user-реплики в историю, `stt`, `tts start` (прошивка переходит в состояние speaking и только после этого принимает аудио-кадры), запуск `runTurn` (горутина).
 5. `runTurn`:
    - горутина LLM: `llm.Stream(turnCtx, msgs, onDelta)` → `dialog.Splitter` → предложения в канал (буфер 16);
-   - для каждого предложения: `dialog.CleanForTTS` при `chat.clean_tts_text` (по умолчанию `true`; удаление эмодзи, markdown, маркеров списков, `*ремарок*` и коротких описаний действий в скобках; пустые после очистки предложения пропускаются; при `false` текст идёт в TTS без изменений) → `tts.Synthesize` (таймаут) → ресемплинг в 16 кГц → нарезка/паддинг до 960 сэмплов → Opus (`EncodeSILK` WB) или PCM (1920 Б) → `tts sentence_start` (текст после очистки) → кадры в `outQueue` (буфер 32, backpressure);
+   - для каждого предложения: `dialog.CleanForTTS` при `chat.clean_tts_text` (по умолчанию `true`; удаление эмодзи, markdown, маркеров списков, `*ремарок*` и коротких описаний действий в скобках; пустые после очистки предложения пропускаются; при `false` текст идёт в TTS без изменений) → `tts.Synthesize` (таймаут) → ресемплинг в согласованный `audio.output_sample_rate` → нарезка/паддинг до `frame_samples` → Opus (`NewOpusEncoderWithConfig`: SILK WB 16 кГц или SWB CELT 24 кГц с RFC 6716 Code 0/2/3) или PCM → `tts sentence_start` → кадры в `outQueue` (буфер 32, backpressure) вместе с `frameDur` и `refPCM16k` для AEC;
    - при первом кадре — событие `evAudioStarted` (event loop выставляет `lastPlayingTurnID` и state=speaking);
    - после закрытия канала предложений — ожидание отправки/дропа всех кадров (`audioWG`), затем `evTurnFinished` (только если `turnID == currentTurnID`): `tts stop`, запись assistant-реплики в историю (очищенной через `CleanForTTS` при `chat.clean_tts_text`), `currentTurnID=0`.
-6. `audioSender` (горутина на сессию): отправляет кадры с темпом 60 мс (первые 2 — бурст), перед отправкой проверяет `frame.turnID == currentTurnID`, иначе дропает и вызывает `done()`.
+6. `audioSender` (горутина на сессию): отправляет кадры с темпом `frameDur` (20/40/60 мс, первые 2 — бурст), перед отправкой проверяет `frame.turnID == currentTurnID`, иначе дропает и вызывает `done()`. Timestamp генерируется строго монотонным и ненулевым со снапом к сетке `lastTS + frameDurMS` при джиттере ≤20 мс; перед `SendWire` референс `refPCM16k` кладётся в `RefBuffer`.
 7. `abortCurrent`: `turnCancel()`, `currentTurnID=0`, дренаж `outQueue` (с вызовом `done`), `tts stop`. `lastPlayingTurnID` не сбрасывается — см. правила abort в `docs/PROTOCOL.md` §3.
 
 ## Контексты и отмена

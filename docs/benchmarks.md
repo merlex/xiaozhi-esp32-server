@@ -35,6 +35,10 @@ XIAOZHI_LOAD_TEST=1 go test ./tests/load/ -run TestLoad -v -timeout 300s
 
 Baseline upstream (`xiaozhi-server` в минимальном all-API режиме + `xiaozhi-mqtt-gateway`) в Docker на этой машине **ещё не снят**: образ `ghcr.io/xinnan-tech/xiaozhi-esp32-server:server-base` доступен (linux/arm64), но для честного прогона нужна рабочая конфигурация провайдеров/моков под upstream и отдельный прогон нагрузки. Пункт остаётся открытым в задаче 18 плана; после снятия цифры нужно добавить в эту таблицу и проверить критерий «RSS Go ≥ 4× ниже upstream».
 
+## Дополнительные режимы (transport-audio-protocol)
+
+Дефолтная конфигурация (`ws_protocol_version: 1`, `output_sample_rate: 16000`, `frame_duration_ms: 60`, `audio.aec.enabled: false`, `barge_in: "asr"`) сохраняет приведённые выше базовые показатели. Режимы WS v2/v3, 24 кГц SWB CELT (20/40/60 мс) и серверного AEC включаются в `config.yaml`; их замеры на Apple M2 Max выполняются `XIAOZHI_LOAD_TEST=1 go test ./tests/load -run TestLoad -v -timeout 300s`, а CPU/RSS на целевом Linux ARM (Raspberry Pi) и декодирование `esp_opus_dec` Code 2/3 требуют отдельной проверки на физическом железе. Бенчмарк AEC на хосте: `go test -bench=BenchmarkProcessorProcessInPlace -benchmem ./internal/aec/...` — ~1.2 мс на 60-мс кадр, 0 B/op, 0 allocs/op.
+
 ## Ограничения
 
 - Замеры сделаны на Apple M2 Max (не Raspberry Pi); на целевом железе производительность `pion/opus` SILK и задержки нужно перепроверить (план, задача 18).

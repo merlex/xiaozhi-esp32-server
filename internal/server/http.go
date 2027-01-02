@@ -243,7 +243,11 @@ func (h *HTTP) handleOTA(w http.ResponseWriter, r *http.Request) {
 				token = mgr.GenerateToken(clientID, deviceID)
 			}
 		}
-		resp.Websocket = &protocol.OTAWebsocket{URL: wsURL, Token: token}
+		wsVer := cfg.Server.WSProtocolVersion
+		if !protocol.ValidWSVersion(wsVer) {
+			wsVer = protocol.WSHelloVersion
+		}
+		resp.Websocket = &protocol.OTAWebsocket{URL: wsURL, Token: token, Version: wsVer}
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

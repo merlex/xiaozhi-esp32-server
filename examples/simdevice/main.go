@@ -37,6 +37,9 @@ func main() {
 	repeats := flag.Int("repeats", 1, "number of turns")
 	mcpEnabled := flag.Bool("mcp", false, "advertise features.mcp and answer mock device MCP requests")
 	abortAfter := flag.Duration("abort-after", 0, "if > 0, send abort after this duration during streaming")
+	wsVersion := flag.Int("ws-version", 0, "WebSocket binary protocol version (0 = from OTA websocket.version, else 1 | 2 | 3)")
+	listenMode := flag.String("listen-mode", "auto", "listen mode: auto | manual | realtime")
+	aecEnabled := flag.Bool("aec", false, "advertise features.aec in hello")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
@@ -62,20 +65,27 @@ func main() {
 		pcm = audio.Resample(pcm, sampleRate, 16000)
 	}
 
+	wsVer := *wsVersion
+	if wsVer == 0 && ota.Websocket != nil {
+		wsVer = ota.Websocket.Version
+	}
+	if wsVer == 0 {
+		wsVer = 1
+	}
 	for i := 0; i < *repeats; i++ {
 		switch tr {
 		case "ws":
 			if ota.Websocket == nil {
 				fatal("OTA response has no websocket block")
 			}
-			if err := runWS(ctx, ota.Websocket.URL, *deviceID, *clientID, ota.Websocket.Token, *text, pcm, *mcpEnabled, *abortAfter); err != nil {
+			if err := runWS(ctx, ota.Websocket.URL, *deviceID, *clientID, ota.Websocket.Token, *text, pcm, *mcpEnabled, *abortAfter, wsVer, *listenMode, *aecEnabled); err != nil {
 				fatal("ws turn %d: %v", i+1, err)
 			}
 		case "mqtt":
 			if ota.MQTT == nil {
 				fatal("OTA response has no mqtt block")
 			}
-			if err := runMQTT(ctx, ota.MQTT, *text, pcm, *mcpEnabled, *abortAfter); err != nil {
+			if err := runMQTT(ctx, ota.MQTT, *text, pcm, *mcpEnabled, *abortAfter, *listenMode, *aecEnabled); err != nil {
 				fatal("mqtt turn %d: %v", i+1, err)
 			}
 		default:
@@ -241,12 +251,15 @@ func handleMockDeviceMCP(sessionID string, payload json.RawMessage) *protocol.MC
 	return &protocol.MCPMessage{Type: "mcp", SessionID: sessionID, Payload: raw}
 }
 
-func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm []int16, mcpEnabled bool, abortAfter time.Duration) error {
+func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm []int16, mcpEnabled bool, abortAfter time.Duration, wsVersion int, listenMode string, aecEnabled bool) error {
 	h := http.Header{}
 	h.Set("device-id", deviceID)
 	h.Set("client-id", clientID)
 	if token != "" {
 		h.Set("Authorization", "Bearer "+token)
+	}
+	if wsVersion >= 1 && wsVersion <= 3 {
+		h.Set("Protocol-Version", fmt.Sprintf("%d", wsVersion))
 	}
 	conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: h})
 	if err != nil {
@@ -256,12 +269,33 @@ func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm
 	conn.SetReadLimit(256 * 1024)
 
 	hello, _ := json.Marshal(map[string]any{
-		"type": "hello", "version": 1, "transport": "websocket",
+		"type": "hello", "version": wsVersion, "transport": "websocket",
 		"audio_params": map[string]any{"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60},
-		"features":     map[string]any{"aec": false, "mcp": mcpEnabled},
+		"features":     map[string]any{"aec": aecEnabled, "mcp": mcpEnabled},
 	})
 	if err := conn.Write(ctx, websocket.MessageText, hello); err != nil {
 		return err
+	}
+	// Wait for the server hello reply before sending listen/audio frames.
+	for {
+		typ, data, err := conn.Read(ctx)
+		if err != nil {
+			return fmt.Errorf("wait hello: %w", err)
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+		var m map[string]any
+		_ = json.Unmarshal(data, &m)
+		if m["type"] == "error" {
+			return fmt.Errorf("server error: %v", m["message"])
+		}
+		if m["type"] == "hello" {
+			if v, ok := m["version"].(float64); ok && v >= 1 && v <= 3 {
+				wsVersion = int(v)
+			}
+			break
+		}
 	}
 	if mcpEnabled {
 		// Brief pause allows async device MCP warmup before sending the utterance.
@@ -280,17 +314,40 @@ func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm
 	}
 
 	if text != "" {
-		msg, _ := json.Marshal(map[string]any{"type": "listen", "state": "detect", "text": text})
+		msg, _ := json.Marshal(map[string]any{"type": "listen", "state": "detect", "mode": listenMode, "text": text})
 		if err := conn.Write(ctx, websocket.MessageText, msg); err != nil {
 			return err
 		}
 	} else {
+		if listenMode != "" {
+			start, _ := json.Marshal(map[string]any{"type": "listen", "state": "start", "mode": listenMode})
+			if err := conn.Write(ctx, websocket.MessageText, start); err != nil {
+				return err
+			}
+		}
 		frames, err := encodeFrames(pcm)
 		if err != nil {
 			return err
 		}
+		ts := uint32(time.Now().UnixMilli())
 		for _, f := range frames {
-			if err := conn.Write(ctx, websocket.MessageBinary, f); err != nil {
+			wire := f
+			switch wsVersion {
+			case 2:
+				b, err := protocol.EncodeWSBinaryV2(protocol.WSBinaryTypeOpus, ts, f)
+				if err != nil {
+					return err
+				}
+				wire = b
+				ts += protocol.FrameDurationMS
+			case 3:
+				b, err := protocol.EncodeWSBinaryV3(protocol.WSBinaryTypeOpus, f)
+				if err != nil {
+					return err
+				}
+				wire = b
+			}
+			if err := conn.Write(ctx, websocket.MessageBinary, wire); err != nil {
 				return err
 			}
 		}
@@ -303,6 +360,16 @@ func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm
 			return fmt.Errorf("read: %w (stt=%q audio=%d)", err, stt, audioFrames)
 		}
 		if typ == websocket.MessageBinary {
+			switch wsVersion {
+			case 2:
+				if _, err := protocol.DecodeWSBinaryV2(data); err != nil {
+					return fmt.Errorf("invalid v2 frame: %w", err)
+				}
+			case 3:
+				if _, err := protocol.DecodeWSBinaryV3(data); err != nil {
+					return fmt.Errorf("invalid v3 frame: %w", err)
+				}
+			}
 			audioFrames++
 			continue
 		}
@@ -334,7 +401,7 @@ func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm
 	}
 }
 
-func runMQTT(ctx context.Context, m *protocol.OTAMQTT, text string, pcm []int16, mcpEnabled bool, abortAfter time.Duration) error {
+func runMQTT(ctx context.Context, m *protocol.OTAMQTT, text string, pcm []int16, mcpEnabled bool, abortAfter time.Duration, listenMode string, aecEnabled bool) error {
 	c, err := mqttclient.Dial(m.Endpoint, mqttclient.Options{ClientID: m.ClientID, Username: m.Username, Password: m.Password})
 	if err != nil {
 		return fmt.Errorf("mqtt dial: %w", err)
@@ -346,7 +413,7 @@ func runMQTT(ctx context.Context, m *protocol.OTAMQTT, text string, pcm []int16,
 	hello, _ := json.Marshal(map[string]any{
 		"type": "hello", "version": 3, "transport": "udp",
 		"audio_params": map[string]any{"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60},
-		"features":     map[string]any{"mcp": mcpEnabled},
+		"features":     map[string]any{"mcp": mcpEnabled, "aec": aecEnabled},
 	})
 	if err := c.Publish(m.PublishTopic, hello, 1); err != nil {
 		return err
@@ -424,11 +491,17 @@ func runMQTT(ctx context.Context, m *protocol.OTAMQTT, text string, pcm []int16,
 	}
 
 	if text != "" {
-		msg, _ := json.Marshal(map[string]any{"type": "listen", "state": "detect", "text": text})
+		msg, _ := json.Marshal(map[string]any{"type": "listen", "state": "detect", "mode": listenMode, "text": text})
 		if err := c.Publish(m.PublishTopic, msg, 1); err != nil {
 			return err
 		}
 	} else {
+		if listenMode != "" {
+			start, _ := json.Marshal(map[string]any{"type": "listen", "state": "start", "mode": listenMode})
+			if err := c.Publish(m.PublishTopic, start, 1); err != nil {
+				return err
+			}
+		}
 		frames, err := encodeFrames(pcm)
 		if err != nil {
 			return err

@@ -102,6 +102,7 @@ async function openDeviceModal(ctx, deviceId) {
         <tr><td>firmware_version</td><td class="mono">${esc(d.firmware_version || np)}</td></tr>
         <tr><td>ota_source / updated</td><td>${d.ota_updated_at ? `${esc(d.ota_source || 'ota')} · ${esc(fmtTime(d.ota_updated_at))}` : esc(np)}</td></tr>
         <tr><td>last_transport</td><td>${esc(d.last_transport || np)}</td></tr>
+        <tr><td>ws_protocol_version</td><td>${d.ws_protocol_version ? `v${esc(d.ws_protocol_version)}` : esc(np)}</td></tr>
         <tr><td>last_revision</td><td class="mono">${esc(d.last_revision || np)}</td></tr>
         <tr><td>last_seen</td><td>${esc(fmtTime(d.last_seen))}</td></tr>
         <tr><td>last_addr</td><td class="mono">${esc(d.last_addr || np)}</td></tr>

@@ -26,7 +26,7 @@ func TestRadioWakeAbortAllowsNextCommandWithoutASRBargeIn(t *testing.T) {
 	attachTools(env, prov)
 	started := make(chan struct{})
 	stopped := make(chan struct{})
-	env.sess.opts.MediaStreamFn = func(ctx context.Context, _ media.PlaybackRequest, _ func([]int16) bool) error {
+	env.sess.opts.MediaStreamFn = func(ctx context.Context, _ media.PlaybackRequest, _, _ int, _ func([]int16) bool) error {
 		close(started)
 		<-ctx.Done()
 		close(stopped)

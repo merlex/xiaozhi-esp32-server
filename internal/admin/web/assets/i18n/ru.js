@@ -96,6 +96,7 @@ export const ru = {
     'config.sec.server': 'Сервер (server)',
     'config.sec.admin': 'Панель управления (admin)',
     'config.sec.chat': 'Диалог (chat)',
+    'config.sec.audio': 'Аудио и AEC (audio)',
     'config.sec.vad': 'VAD (vad)',
     'config.sec.asr': 'Распознавание речи (asr)',
     'config.sec.llm': 'Языковая модель (llm)',

@@ -67,6 +67,15 @@ func Preflight(ctx context.Context, rawURL string, timeout time.Duration, allowP
 // so long radio streams stay open until ctx is cancelled or EOF), decodes MP3 to 16 kHz mono
 // PCM with a stateful linear resampler, and delivers exact 960-sample (60 ms) frames to onFrame.
 func StreamPCM(ctx context.Context, rawURL string, dialTimeout time.Duration, allowPrivate bool, onFrame func([]int16) bool) error {
+	return StreamPCMWithFormat(ctx, rawURL, dialTimeout, allowPrivate, protocol.SampleRate, protocol.SamplesPerFrame, onFrame)
+}
+
+// StreamPCMWithFormat streams MP3 decoded and resampled to outSR and delivers exact
+// frameSamples-sample frames to onFrame.
+func StreamPCMWithFormat(ctx context.Context, rawURL string, dialTimeout time.Duration, allowPrivate bool, outSR, frameSamples int, onFrame func([]int16) bool) error {
+	if outSR <= 0 || frameSamples <= 0 {
+		return fmt.Errorf("invalid stream format: rate=%d frame=%d", outSR, frameSamples)
+	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || !isAllowedScheme(u.Scheme) {
 		return fmt.Errorf("%w: invalid stream url", ErrSSRFBlocked)
@@ -97,7 +106,7 @@ func StreamPCM(ctx context.Context, rawURL string, dialTimeout time.Duration, al
 	if inSR <= 0 {
 		return fmt.Errorf("stream invalid sample rate %d", inSR)
 	}
-	return decodeAndResample(ctx, dec, inSR, protocol.SampleRate, protocol.SamplesPerFrame, onFrame)
+	return decodeAndResample(ctx, dec, inSR, outSR, frameSamples, onFrame)
 }
 
 func decodeAndResample(ctx context.Context, r io.Reader, inSR, outSR, frameSamples int, onFrame func([]int16) bool) error {

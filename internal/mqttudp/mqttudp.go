@@ -374,7 +374,7 @@ func (e *entry) close(reason string) {
 	})
 }
 
-func (e *entry) sendAudio(payload []byte) {
+func (e *entry) sendAudio(payload []byte, timestamp uint32) {
 	if len(payload) == 0 || len(payload) > 0xffff {
 		return
 	}
@@ -397,7 +397,7 @@ func (e *entry) sendAudio(payload []byte) {
 		Type:         protocol.UDPTypeAudio,
 		PayloadLen:   uint16(len(payload)),
 		ConnectionID: e.connectionID,
-		Timestamp:    uint32(time.Now().UnixMilli()),
+		Timestamp:    timestamp,
 		Sequence:     seq,
 	}
 	header := hdr.Marshal()
@@ -420,8 +420,8 @@ func (o *udpOutput) SendJSON(_ context.Context, v any) error {
 	return o.e.client.Publish("devices/p2p/"+o.e.macSafe, b)
 }
 
-func (o *udpOutput) SendWire(_ context.Context, data []byte) error {
-	o.e.sendAudio(data)
+func (o *udpOutput) SendWire(_ context.Context, data []byte, timestamp uint32) error {
+	o.e.sendAudio(data, timestamp)
 	return nil
 }
 
@@ -505,7 +505,7 @@ func (s *Service) handleUDP(pkt []byte, addr *net.UDPAddr) {
 		if len(plain) == 0 {
 			return
 		}
-		e.session.EnqueueAudio(plain)
+		e.session.EnqueueAudioPacket(plain, hdr.Timestamp)
 	default:
 		// unknown packet type: drop
 	}

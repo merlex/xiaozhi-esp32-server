@@ -14,8 +14,9 @@ type OTAFirmware struct {
 
 // OTAWebsocket is the websocket block of the OTA response.
 type OTAWebsocket struct {
-	URL   string `json:"url"`
-	Token string `json:"token"`
+	URL     string `json:"url"`
+	Token   string `json:"token"`
+	Version int    `json:"version,omitempty"`
 }
 
 // OTAMQTT is the mqtt block of the OTA response.

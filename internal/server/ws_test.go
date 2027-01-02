@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -296,6 +295,185 @@ func TestWSE2EFlow(t *testing.T) {
 	if len(deps.Sessions.List()) != 1 {
 		t.Fatalf("expected 1 active session, got %+v", deps.Sessions.List())
 	}
-	_ = errors.New("")
-	_ = protocol.WSHelloVersion
+}
+
+func TestWSProtocolVersionValidation(t *testing.T) {
+	_, _, srv := newWSForTest(t, nil)
+	h := http.Header{}
+	h.Set("device-id", "dev-v")
+	h.Set("client-id", "cid-v")
+	h.Set("Protocol-Version", "4")
+	if conn, resp, err := dialWS(t, srv, h); err == nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+		t.Fatal("invalid Protocol-Version accepted")
+	} else if resp == nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400, got resp=%v err=%v", resp, err)
+	}
+
+	// Header/body mismatch closes session with error.
+	h2 := http.Header{}
+	h2.Set("device-id", "dev-v2")
+	h2.Set("client-id", "cid-v2")
+	h2.Set("Protocol-Version", "2")
+	conn, _, err := dialWS(t, srv, h2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	msg := map[string]any{"type": "hello", "version": 1, "transport": "websocket",
+		"audio_params": map[string]any{"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}}
+	b, _ := json.Marshal(msg)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+		t.Fatal(err)
+	}
+	typ, data, err := conn.Read(ctx)
+	cancel()
+	if err != nil || typ != websocket.MessageText || !strings.Contains(string(data), `"type":"error"`) {
+		t.Fatalf("expected version mismatch error, typ=%v data=%s err=%v", typ, data, err)
+	}
+
+	// Body-only version 3 without header works and replies version 3.
+	h3 := http.Header{}
+	h3.Set("device-id", "dev-v3")
+	conn3, _, err := dialWS(t, srv, h3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn3.Close(websocket.StatusNormalClosure, "")
+	msg["version"] = 3
+	b, _ = json.Marshal(msg)
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	if err := conn3.Write(ctx, websocket.MessageText, b); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	reply := readHelloReply(t, conn3)
+	if reply["version"].(float64) != 3 {
+		t.Fatalf("body-only v3 reply=%#v", reply)
+	}
+}
+
+func TestWSProtocolV2TypeJSONFrame(t *testing.T) {
+	_, _, srv := newWSForTest(t, nil)
+	h := http.Header{}
+	h.Set("device-id", "dev-v2-json")
+	h.Set("client-id", "cid-v2-json")
+	h.Set("Protocol-Version", "2")
+	conn, _, err := dialWS(t, srv, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	hello := map[string]any{"type": "hello", "version": 2, "transport": "websocket",
+		"audio_params": map[string]any{"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}}
+	b, _ := json.Marshal(hello)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	_ = readHelloReply(t, conn)
+	frame, err := protocol.EncodeWSBinaryV2(protocol.WSBinaryTypeJSON, 0, []byte(`{"type":"listen","state":"detect","text":"json hello"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	if err := conn.Write(ctx, websocket.MessageBinary, frame); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		typ, data, err := conn.Read(ctx)
+		cancel()
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+		var m map[string]any
+		_ = json.Unmarshal(data, &m)
+		if m["type"] == "stt" {
+			if m["text"] != "json hello" {
+				t.Fatalf("stt text=%v want json hello", m["text"])
+			}
+			return
+		}
+	}
+}
+
+func TestWSProtocolV2With24kAudio(t *testing.T) {
+	_, _, srv := newWSForTest(t, func(c *config.Config) {
+		c.Audio.OutputSampleRate = 24000
+		c.Audio.FrameDurationMS = 60
+	})
+	h := http.Header{}
+	h.Set("device-id", "dev-v2-audio")
+	h.Set("client-id", "cid-v2-audio")
+	h.Set("Protocol-Version", "2")
+	conn, _, err := dialWS(t, srv, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	hello := map[string]any{"type": "hello", "version": 2, "transport": "websocket",
+		"audio_params": map[string]any{"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}}
+	b, _ := json.Marshal(hello)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	reply := readHelloReply(t, conn)
+	if reply["version"].(float64) != 2 {
+		t.Fatalf("reply version=%v", reply["version"])
+	}
+	ap := reply["audio_params"].(map[string]any)
+	if ap["sample_rate"].(float64) != 24000 || ap["frame_duration"].(float64) != 60 {
+		t.Fatalf("audio_params=%#v", ap)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"listen","state":"detect","text":"hi"}`)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	dec, err := audio.NewOpusDecoderAt(24000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotAudio := 0
+	deadline := time.Now().Add(5 * time.Second)
+	var prevTS uint32
+	for gotAudio < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for v2 audio, got %d", gotAudio)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Until(deadline))
+		typ, data, err := conn.Read(ctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if typ != websocket.MessageBinary {
+			continue
+		}
+		f, err := protocol.DecodeWSBinaryV2(data)
+		if err != nil {
+			t.Fatalf("decode v2: %v", err)
+		}
+		if f.Type != protocol.WSBinaryTypeOpus || f.Timestamp == 0 {
+			t.Fatalf("unexpected v2 frame: %+v", f)
+		}
+		if prevTS != 0 && int32(f.Timestamp-prevTS) <= 0 {
+			t.Fatalf("timestamps not monotonic: %d -> %d", prevTS, f.Timestamp)
+		}
+		prevTS = f.Timestamp
+		out, err := dec.Decode(f.Payload)
+		if err != nil || len(out) != 1440 {
+			t.Fatalf("decode 24k opus: len=%d err=%v", len(out), err)
+		}
+		gotAudio++
+	}
 }

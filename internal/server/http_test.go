@@ -79,8 +79,20 @@ func TestOTAWebsocketBranch(t *testing.T) {
 	if out.Websocket == nil || out.MQTT != nil {
 		t.Fatalf("expected websocket block only: %+v", out)
 	}
-	if out.Websocket.URL != "ws://127.0.0.1:9123/xiaozhi/v1/" || out.Websocket.Token != "" {
+	if out.Websocket.URL != "ws://127.0.0.1:9123/xiaozhi/v1/" || out.Websocket.Token != "" || out.Websocket.Version != 1 {
 		t.Fatalf("websocket=%+v", out.Websocket)
+	}
+}
+
+func TestOTAWebsocketVersionConfigured(t *testing.T) {
+	for _, ver := range []int{1, 2, 3} {
+		h := newHTTPForTest(t, func(c *config.Config) { c.Server.WSProtocolVersion = ver })
+		srv := httptest.NewServer(h.Handler())
+		_, out := postOTA(t, srv, "aa:bb:cc", "cid", "", "1.0.0")
+		srv.Close()
+		if out.Websocket == nil || out.Websocket.Version != ver {
+			t.Fatalf("version %d: got %+v", ver, out.Websocket)
+		}
 	}
 }
 

@@ -178,3 +178,25 @@ func TestConcurrentObserveOTAAndFlushRaceFree(t *testing.T) {
 		t.Fatalf("expected 20 devices after concurrent OTA+Flush, got %d", len(r2.List()))
 	}
 }
+
+func TestObserveHelloPatchWSProtocolVersion(t *testing.T) {
+	r := NewRegistry("")
+	v2 := 2
+	r.ObserveHelloPatch("dev-ws", HelloPatch{Transport: "websocket", WSProtocolVersion: &v2})
+	got, ok := r.Get("dev-ws")
+	if !ok || got.WSProtocolVersion != 2 {
+		t.Fatalf("ws version=%d ok=%v", got.WSProtocolVersion, ok)
+	}
+	// Omitted version preserves previous value.
+	r.ObserveHelloPatch("dev-ws", HelloPatch{Transport: "websocket"})
+	got2, _ := r.Get("dev-ws")
+	if got2.WSProtocolVersion != 2 {
+		t.Fatalf("omitted ws version overwrote: %d", got2.WSProtocolVersion)
+	}
+	v3 := 3
+	r.ObserveHelloPatch("dev-ws", HelloPatch{Transport: "websocket", WSProtocolVersion: &v3})
+	got3, _ := r.Get("dev-ws")
+	if got3.WSProtocolVersion != 3 {
+		t.Fatalf("ws version update failed: %d", got3.WSProtocolVersion)
+	}
+}

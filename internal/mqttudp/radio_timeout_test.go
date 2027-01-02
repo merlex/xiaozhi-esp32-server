@@ -30,7 +30,7 @@ func TestSendAudioUpdatesLastActivity(t *testing.T) {
 		remote:       sink.LocalAddr().(*net.UDPAddr),
 		lastActivity: oldTime,
 	}
-	e.sendAudio([]byte{1, 2, 3, 4})
+	e.sendAudio([]byte{1, 2, 3, 4}, 1)
 
 	e.mu.Lock()
 	after := e.lastActivity

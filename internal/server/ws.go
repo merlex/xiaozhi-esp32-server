@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/auth"
+	"github.com/merlex/xiaozhi-esp32-server/internal/protocol"
 	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
 	"github.com/merlex/xiaozhi-esp32-server/internal/session"
 )
@@ -96,6 +99,21 @@ func headerOrQuery(r *http.Request, name string) string {
 	return strings.TrimSpace(r.URL.Query().Get(name))
 }
 
+func parseWSProtocolVersion(r *http.Request) (int, error) {
+	raw := headerOrQuery(r, "Protocol-Version")
+	if raw == "" {
+		raw = headerOrQuery(r, "protocol-version")
+	}
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || !protocol.ValidWSVersion(v) {
+		return 0, fmt.Errorf("unsupported protocol version %q", raw)
+	}
+	return v, nil
+}
+
 func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 	deps, releaseDeps := w.prov.Acquire()
 	released := false
@@ -125,6 +143,13 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	protocolVersion, err := parseWSProtocolVersion(r)
+	if err != nil {
+		w.logger.Debug("invalid ws protocol version header", "device_id", deviceID, "err", err)
+		http.Error(rw, "unsupported websocket protocol version", http.StatusBadRequest)
+		return
+	}
+
 	conn, err := websocket.Accept(rw, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		w.logger.Debug("ws accept failed", "err", err)
@@ -141,6 +166,7 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 	}()
 
 	out := &wsOutput{conn: conn}
+	out.wsVersion.Store(uint32(protocolVersion))
 	sid := randomID()
 	opts := session.Options{
 		SessionID:      sid,
@@ -150,8 +176,9 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 		Cfg:            cfg,
 		Output:         out,
 		Hello: session.TransportHello{
-			Transport:      "websocket",
-			AllowedFormats: []string{"opus", "pcm"},
+			Transport:         "websocket",
+			WSProtocolVersion: protocolVersion,
+			AllowedFormats:    []string{"opus", "pcm"},
 		},
 		ASR:      deps.ASR,
 		LLM:      deps.LLM,
@@ -181,6 +208,26 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 		sess.Run(ctx)
 	}()
 
+	dropFrame := func(reason string) {
+		if deps.Metrics != nil {
+			deps.Metrics.DroppedFrames.Add(1)
+		}
+		w.logger.Debug("ws frame dropped", "session_id", sid, "reason", reason)
+	}
+	dispatchBinary := func(msgType uint16, payload []byte, ts uint32) {
+		switch msgType {
+		case protocol.WSBinaryTypeOpus:
+			sess.EnqueueAudioPacket(payload, ts)
+		case protocol.WSBinaryTypeJSON:
+			if len(payload) > protocol.MaxJSONBytes {
+				dropFrame("json too large")
+				return
+			}
+			sess.EnqueueJSON(payload)
+		default:
+			dropFrame("unknown binary type")
+		}
+	}
 	for {
 		typ, data, err := conn.Read(ctx)
 		if err != nil {
@@ -190,7 +237,28 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 		case websocket.MessageText:
 			sess.EnqueueJSON(data)
 		case websocket.MessageBinary:
-			sess.EnqueueAudio(data)
+			switch out.wsVersion.Load() {
+			case 0:
+				dropFrame("binary frame before hello")
+			case 1:
+				sess.EnqueueAudioPacket(data, 0)
+			case 2:
+				frame, err := protocol.DecodeWSBinaryV2(data)
+				if err != nil {
+					dropFrame("invalid v2 frame")
+					continue
+				}
+				dispatchBinary(frame.Type, frame.Payload, frame.Timestamp)
+			case 3:
+				frame, err := protocol.DecodeWSBinaryV3(data)
+				if err != nil {
+					dropFrame("invalid v3 frame")
+					continue
+				}
+				dispatchBinary(frame.Type, frame.Payload, 0)
+			default:
+				dropFrame("unknown protocol version")
+			}
 		}
 	}
 	cancel()
@@ -202,10 +270,13 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 }
 
 type wsOutput struct {
-	conn   *websocket.Conn
-	wmu    sync.Mutex
-	closed atomic.Bool
+	conn      *websocket.Conn
+	wmu       sync.Mutex
+	wsVersion atomic.Uint32
+	closed    atomic.Bool
 }
+
+func (o *wsOutput) SetWSVersion(version uint32) { o.wsVersion.Store(version) }
 
 func (o *wsOutput) SendJSON(ctx context.Context, v any) error {
 	b, err := json.Marshal(v)
@@ -217,7 +288,21 @@ func (o *wsOutput) SendJSON(ctx context.Context, v any) error {
 	return o.conn.Write(ctx, websocket.MessageText, b)
 }
 
-func (o *wsOutput) SendWire(ctx context.Context, data []byte) error {
+func (o *wsOutput) SendWire(ctx context.Context, data []byte, timestamp uint32) error {
+	switch o.wsVersion.Load() {
+	case 2:
+		frame, err := protocol.EncodeWSBinaryV2(protocol.WSBinaryTypeOpus, timestamp, data)
+		if err != nil {
+			return err
+		}
+		data = frame
+	case 3:
+		frame, err := protocol.EncodeWSBinaryV3(protocol.WSBinaryTypeOpus, data)
+		if err != nil {
+			return err
+		}
+		data = frame
+	}
 	o.wmu.Lock()
 	defer o.wmu.Unlock()
 	return o.conn.Write(ctx, websocket.MessageBinary, data)
