@@ -27,20 +27,21 @@ type CapabilitiesMeta struct {
 
 // Info describes a known device.
 type Info struct {
-	DeviceID        string            `json:"device_id"`
-	LastSeen        int64             `json:"last_seen"`
-	Sessions        int               `json:"sessions"`
-	LastAddr        string            `json:"last_addr,omitempty"`
-	BoardModel      string            `json:"board_model,omitempty"`
-	FirmwareVersion string            `json:"firmware_version,omitempty"`
-	OTAUpdatedAt    int64             `json:"ota_updated_at,omitempty"`
-	OTASource       string            `json:"ota_source,omitempty"`
-	LastTransport   string            `json:"last_transport,omitempty"`
-	LastSessionAt   int64             `json:"last_session_at,omitempty"`
-	LastRevision    string            `json:"last_revision,omitempty"`
-	AudioParams     *AudioMeta        `json:"audio_params,omitempty"`
-	Capabilities    *CapabilitiesMeta `json:"capabilities,omitempty"`
-	HelloUpdatedAt  int64             `json:"hello_updated_at,omitempty"`
+	DeviceID          string            `json:"device_id"`
+	LastSeen          int64             `json:"last_seen"`
+	Sessions          int               `json:"sessions"`
+	LastAddr          string            `json:"last_addr,omitempty"`
+	BoardModel        string            `json:"board_model,omitempty"`
+	FirmwareVersion   string            `json:"firmware_version,omitempty"`
+	OTAUpdatedAt      int64             `json:"ota_updated_at,omitempty"`
+	OTASource         string            `json:"ota_source,omitempty"`
+	LastTransport     string            `json:"last_transport,omitempty"`
+	WSProtocolVersion int               `json:"ws_protocol_version,omitempty"`
+	LastSessionAt     int64             `json:"last_session_at,omitempty"`
+	LastRevision      string            `json:"last_revision,omitempty"`
+	AudioParams       *AudioMeta        `json:"audio_params,omitempty"`
+	Capabilities      *CapabilitiesMeta `json:"capabilities,omitempty"`
+	HelloUpdatedAt    int64             `json:"hello_updated_at,omitempty"`
 }
 
 const activityFlushInterval = 10 * time.Second
@@ -272,11 +273,12 @@ func (r *Registry) TouchSession(deviceID, addr, transport, revision string) {
 // HelloPatch carries only the metadata fields actually present in a hello handshake.
 // Omitted (nil/zero) fields never overwrite previously known device characteristics.
 type HelloPatch struct {
-	Transport string
-	Audio     *AudioMeta
-	AEC       *bool
-	MCP       *bool
-	UDPProbe  *bool
+	Transport         string
+	WSProtocolVersion *int
+	Audio             *AudioMeta
+	AEC               *bool
+	MCP               *bool
+	UDPProbe          *bool
 }
 
 // ObserveHello records normalized audio params and capability flags from a hello handshake.
@@ -306,6 +308,10 @@ func (r *Registry) ObserveHelloPatch(deviceID string, patch HelloPatch) {
 		info.LastTransport = t
 	}
 	updatedMeta := false
+	if patch.WSProtocolVersion != nil && *patch.WSProtocolVersion > 0 {
+		info.WSProtocolVersion = *patch.WSProtocolVersion
+		updatedMeta = true
+	}
 	if patch.Audio != nil {
 		if info.AudioParams == nil {
 			info.AudioParams = &AudioMeta{}

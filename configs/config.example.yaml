@@ -10,6 +10,7 @@ server:
   http_listen: "0.0.0.0:8003"   # OTA + healthz + admin
   ws_listen: "0.0.0.0:8000"     # WebSocket /xiaozhi/v1/
   public_ws_url: ""              # optional: ws://host:8000/xiaozhi/v1/
+  ws_protocol_version: 1         # WebSocket binary protocol advertised in OTA: 1 | 2 | 3 (server accepts all three)
   timezone_offset: 8             # hours; OTA returns timezone_offset * 60 minutes
   auth:                          # WebSocket auth (upstream HMAC token, not JWT)
     enabled: false
@@ -28,7 +29,7 @@ log:
 
 chat:
   system_prompt: "You are a friendly voice assistant. Reply briefly (1-2 sentences) in the user's language using plain speakable text only: no emojis, markdown, lists, asterisks, or action/emotion notes in parentheses. Never say you are a text model. If the question is unclear, ask a short clarifying question. For current weather, news, or online radio, always call the matching tool instead of saying you have no internet access: builtin__weather, builtin__news, builtin__play_radio, builtin__stop_media. Use the tool result in your reply and briefly report tool errors."
-  barge_in: "asr"                # asr (default: new recognized utterance interrupts playback) | none
+  barge_in: "asr"                # asr (default) | vad (asr + early VAD interrupt in realtime with device/server AEC) | none
   abort_late_window: "500ms"     # ignore late abort only within this window after barge-in (while thinking)
   clean_tts_text: true           # strip emoji, markdown and stage directions before TTS and in assistant history; false = pass text as is
   idle_timeout: "120s"           # close idle sessions after this period (0 = disabled)
@@ -39,6 +40,16 @@ chat:
   max_history_chars: 4000
   history_dir: "data/devices"
   registry_file: "data/devices/registry.json"
+
+audio:
+  output_sample_rate: 16000      # TTS/radio/hello output rate: 16000 | 24000
+  frame_duration_ms: 60          # output frame duration: 20 | 40 | 60
+  opus_bitrate: 0                # 0 = auto (24000 SILK@16k, 32000 CELT@24k) | 6000..128000
+  aec:                           # pure-Go server AEC (requires realtime listen.mode + timestamp transport)
+    enabled: false
+    filter_length_ms: 128        # echo tail, 64..512 (rounded to 4 ms / 64-sample blocks)
+    step_size: 0.4               # adaptive filter step size, (0, 1.0] (effective PBFDAF mu = 4x this)
+    suppress_db: 18              # residual echo suppression, 0..40
 
 vad:
   provider: "energy"

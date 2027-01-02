@@ -2,6 +2,7 @@ package audio
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -59,6 +60,132 @@ func TestOpusSILKRoundTrip(t *testing.T) {
 	}
 	if _, err := dec.Decode(nil); err == nil {
 		t.Fatal("decode of empty packet must fail")
+	}
+}
+
+func TestOpusEncoderConfigsRoundTrip(t *testing.T) {
+	for _, sr := range []int{16000, 24000} {
+		for _, dur := range []int{20, 40, 60} {
+			for _, br := range []int{0, 32000} {
+				name := fmt.Sprintf("sr%d_dur%d_br%d", sr, dur, br)
+				t.Run(name, func(t *testing.T) {
+					enc, err := NewOpusEncoderWithConfig(EncoderConfig{SampleRate: sr, FrameDuration: dur, Bitrate: br})
+					if err != nil {
+						t.Fatal(err)
+					}
+					dec, err := NewOpusDecoderAt(sr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					n := sr * dur / 1000
+					pkt, err := enc.Encode(sine(sr, n, 440))
+					if err != nil {
+						t.Fatalf("encode: %v", err)
+					}
+					if len(pkt) == 0 || len(pkt) > 1200 {
+						t.Fatalf("unexpected packet size %d", len(pkt))
+					}
+					out, err := dec.Decode(pkt)
+					if err != nil {
+						t.Fatalf("decode: %v", err)
+					}
+					if len(out) != n {
+						t.Fatalf("decoded %d samples, want %d (pkt % x)", len(out), n, pkt[:min(len(pkt), 8)])
+					}
+					if r := rms(out); r < 1000 {
+						t.Fatalf("decoded RMS too low: %.1f", r)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestOpusEncoderConfigErrors(t *testing.T) {
+	bad := []EncoderConfig{
+		{SampleRate: 8000, FrameDuration: 60},
+		{SampleRate: 16000, FrameDuration: 30},
+		{SampleRate: 16000, FrameDuration: 60, Bitrate: 1000},
+	}
+	for _, cfg := range bad {
+		if _, err := NewOpusEncoderWithConfig(cfg); err == nil {
+			t.Errorf("expected error for %+v", cfg)
+		}
+	}
+	enc, err := NewOpusEncoderWithConfig(EncoderConfig{SampleRate: 24000, FrameDuration: 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Encode(make([]int16, 480)); err == nil {
+		t.Fatal("wrong frame size must fail for 24k/40ms")
+	}
+}
+
+func TestResample16kAntiAliasing(t *testing.T) {
+	// In-band 440 Hz tone must survive.
+	low := sine(24000, 2400, 440)
+	out := Resample16k(low, 24000)
+	if len(out) != 1600 {
+		t.Fatalf("len=%d want 1600", len(out))
+	}
+	if r := rms(out); r < 4000 {
+		t.Fatalf("in-band RMS too low: %.1f", r)
+	}
+	// Above-Nyquist 10 kHz tone must be strongly attenuated (no aliasing to 6 kHz).
+	high := sine(24000, 2400, 10000)
+	outHigh := Resample16k(high, 24000)
+	if r := rms(outHigh); r > 1500 {
+		t.Fatalf("high-frequency aliasing not suppressed: RMS=%.1f", r)
+	}
+	if got := Resample16k(low, 16000); len(got) != len(low) {
+		t.Fatal("16k passthrough changed length")
+	}
+}
+
+func TestUpsample2xPreservesAmplitude(t *testing.T) {
+	src := sine(24000, 1440, 440)
+	up := newUpsample2x()
+	out := make([]float32, len(src)*2)
+	n := up.process(src, out)
+	if n != len(src)*2 {
+		t.Fatalf("upsampled len=%d want %d", n, len(src)*2)
+	}
+	// Skip filter warm-up, measure amplitude of both phases.
+	var sum float64
+	start := 64
+	for i := start; i < n; i++ {
+		v := float64(out[i]) * 32768
+		sum += v * v
+	}
+	rmsOut := math.Sqrt(sum / float64(n-start))
+	if rmsOut < 7800 || rmsOut > 9200 {
+		t.Fatalf("upsampled RMS=%.0f, want ~8485 (±10%%)", rmsOut)
+	}
+}
+
+func TestDecimator24to16StatefulContinuity(t *testing.T) {
+	total := sine(24000, 1440*4, 440)
+	dec := NewDecimator24to16()
+	var got []int16
+	for off := 0; off < len(total); off += 1440 {
+		frame := dec.Process(total[off : off+1440])
+		if len(frame) != 960 {
+			t.Fatalf("frame out len=%d want 960", len(frame))
+		}
+		if r := rms(frame); r < 5000 {
+			t.Fatalf("frame RMS dropped at boundary: %.0f", r)
+		}
+		got = append(got, frame...)
+	}
+	if len(got) != 3840 {
+		t.Fatalf("total out len=%d want 3840", len(got))
+	}
+	// Compare against one-shot processing: identical samples after startup.
+	oneShot := NewDecimator24to16().Process(total)
+	for i := range got {
+		if got[i] != oneShot[i] {
+			t.Fatalf("stateful mismatch at %d: %d vs %d", i, got[i], oneShot[i])
+		}
 	}
 }
 
@@ -154,5 +281,26 @@ func TestResampleAndConverters(t *testing.T) {
 	}
 	if binary.LittleEndian.Uint32(wav[24:28]) != 16000 {
 		t.Fatalf("wav sample rate not encoded")
+	}
+}
+
+func TestAppendOpusLengthBoundaries(t *testing.T) {
+	cases := []struct {
+		n    int
+		want []byte
+	}{
+		{0, []byte{0}},
+		{251, []byte{251}},
+		{252, []byte{252, 0}},
+		{253, []byte{253, 0}},
+		{255, []byte{255, 0}},
+		{256, []byte{252, 1}},
+		{1024, []byte{252, 193}},
+	}
+	for _, tc := range cases {
+		got := appendOpusLength(nil, tc.n)
+		if len(got) != len(tc.want) || got[0] != tc.want[0] || (len(got) > 1 && got[1] != tc.want[1]) {
+			t.Fatalf("n=%d got %v want %v", tc.n, got, tc.want)
+		}
 	}
 }

@@ -18,7 +18,7 @@ Failed auth attempts are rate-limited per client IP (10 failures/minute -> `429 
 | Method & Path | Description |
 |---|---|
 | `GET /admin/api/status` | Process-wide counters & metrics since startup (`uptime_sec`, `goroutines`, `rss_bytes`, `heap_alloc`, `active_sessions`, `total_sessions`, `turns`, `errors`, `stages`, etc.). |
-| `GET /admin/api/devices` | Array of known devices sorted by `last_seen` desc. Backward-compatible array shape enriched with `online`, `active_sessions`, `board_model`, `firmware_version`, `last_transport`, `last_revision`, `audio_params`, `capabilities`, `ota_updated_at`, `hello_updated_at`. |
+| `GET /admin/api/devices` | Array of known devices sorted by `last_seen` desc. Backward-compatible array shape enriched with `online`, `active_sessions`, `board_model`, `firmware_version`, `last_transport`, `ws_protocol_version`, `last_revision`, `audio_params`, `capabilities`, `ota_updated_at`, `hello_updated_at`. |
 | `GET /admin/api/sessions` | Active sessions snapshot (`session_id`, `device_id`, `transport`, `state`, `since`, `last_activity`, `turns`, `config_revision`). |
 | `POST /admin/api/sessions/disconnect` | Disconnect all active sessions so devices reconnect with the latest settings snapshot (`{"ok": true, "disconnected": <n>}`). |
 | `POST /admin/api/sessions/{id}/disconnect` | Disconnect one active session by `session_id` (`200 {"ok": true}` or `404` if not found). |
@@ -260,9 +260,9 @@ Supported `type` values:
 |---|---|---|
 | `mcp.*` (except `allow_private_endpoints`, `allowed_private_hosts`), `tools.*` (except `search.allow_private_endpoints`, `search.allowed_private_hosts`), `media.*` (except `allow_private_streams`) | `new_sessions` | Yes (stdio servers read-only per Q3) |
 | `mcp.allow_private_endpoints`, `mcp.allowed_private_hosts`, `tools.search.allow_private_endpoints`, `tools.search.allowed_private_hosts`, `media.allow_private_streams` | `new_sessions` | No (base YAML security policy only) |
-| `asr.*`, `llm.*`, `tts.*`, `chat.system_prompt`, `chat.barge_in`, `chat.clean_tts_text`, `chat.abort_late_window`, `chat.idle_timeout`, `chat.*_timeout`, `chat.max_history_*`, `vad.*`, `log.format` | `new_sessions` | No (read-only in v1 per Q1; reload via YAML) |
+| `asr.*`, `llm.*`, `tts.*`, `audio.*`, `chat.system_prompt`, `chat.barge_in`, `chat.clean_tts_text`, `chat.abort_late_window`, `chat.idle_timeout`, `chat.*_timeout`, `chat.max_history_*`, `vad.*`, `log.format`, `server.ws_protocol_version` | `new_sessions` | No (read-only in v1 per Q1; reload via YAML) |
 | `log.level` | `immediate_global` | No (read-only in v1 per Q1; hot-reloadable via YAML) |
-| `server.*`, `admin.*`, `mqttudp.*`, `chat.history_dir`, `chat.registry_file`, `observability.*` | `restart_required` | No (startup-captured snapshot) |
+| `server.*` (кроме `server.ws_protocol_version`), `admin.*`, `mqttudp.*`, `chat.history_dir`, `chat.registry_file`, `observability.*` | `restart_required` | No (startup-captured snapshot) |
 
 ---
 

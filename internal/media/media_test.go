@@ -138,3 +138,32 @@ func TestPreflightAndStreamPCMRoundTripOpus(t *testing.T) {
 		t.Fatalf("expected >= 2 decoded frames, got %d", frames)
 	}
 }
+
+func TestStreamPCMWithFormat24k(t *testing.T) {
+	mp3Data, err := os.ReadFile(filepath.Join("..", "audio", "testdata", "sine_24k.mp3"))
+	if err != nil {
+		t.Fatalf("read mp3 fixture: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write(mp3Data)
+	}))
+	defer srv.Close()
+	for _, frameSamples := range []int{480, 960, 1440} {
+		frames := 0
+		err := StreamPCMWithFormat(context.Background(), srv.URL, 3*time.Second, true, 24000, frameSamples, func(frame []int16) bool {
+			if len(frame) != frameSamples {
+				t.Errorf("frame len=%d want %d", len(frame), frameSamples)
+				return false
+			}
+			frames++
+			return frames < 4
+		})
+		if err != nil {
+			t.Fatalf("StreamPCMWithFormat(%d): %v", frameSamples, err)
+		}
+		if frames < 2 {
+			t.Fatalf("frameSamples=%d: got %d frames, want >=2", frameSamples, frames)
+		}
+	}
+}

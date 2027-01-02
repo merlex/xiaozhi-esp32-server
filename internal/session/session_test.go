@@ -37,12 +37,13 @@ type fakeOutput struct {
 	mu      sync.Mutex
 	jsonCh  chan map[string]any
 	wireCh  chan []byte
+	wireTS  chan uint32
 	allJSON []map[string]any
 	closed  atomic.Bool
 }
 
 func newFakeOutput() *fakeOutput {
-	return &fakeOutput{jsonCh: make(chan map[string]any, 512), wireCh: make(chan []byte, 2048)}
+	return &fakeOutput{jsonCh: make(chan map[string]any, 512), wireCh: make(chan []byte, 2048), wireTS: make(chan uint32, 2048)}
 }
 
 func (o *fakeOutput) SendJSON(_ context.Context, v any) error {
@@ -62,9 +63,13 @@ func (o *fakeOutput) SendJSON(_ context.Context, v any) error {
 	return nil
 }
 
-func (o *fakeOutput) SendWire(_ context.Context, data []byte) error {
+func (o *fakeOutput) SendWire(_ context.Context, data []byte, ts uint32) error {
 	cp := append([]byte(nil), data...)
 	o.wireCh <- cp
+	select {
+	case o.wireTS <- ts:
+	default:
+	}
 	return nil
 }
 
@@ -90,6 +95,14 @@ drainedJSON:
 	for {
 		select {
 		case <-o.wireCh:
+		default:
+			goto drainedWire
+		}
+	}
+drainedWire:
+	for {
+		select {
+		case <-o.wireTS:
 		default:
 			return
 		}
@@ -763,6 +776,116 @@ func TestBargeInNone(t *testing.T) {
 		return m["type"] == "tts" && m["state"] == "stop"
 	})
 	env.waitTurnIdle(t)
+}
+
+func TestNextSendTimestampSnapAndStall(t *testing.T) {
+	var ts uint32
+	base := uint32(1000)
+	ts = nextSendTimestamp(base, ts, 60)
+	if ts != base {
+		t.Fatalf("first ts=%d want %d", ts, base)
+	}
+	// Small jitter 5 ms snaps to grid.
+	ts2 := nextSendTimestamp(base+65, ts, 60)
+	if ts2 != base+60 {
+		t.Fatalf("jitter ts=%d want %d", ts2, base+60)
+	}
+	// Stall > 20 ms jumps to wall clock.
+	ts3 := nextSendTimestamp(base+200, ts2, 60)
+	if ts3 != base+200 {
+		t.Fatalf("stall ts=%d want %d", ts3, base+200)
+	}
+	// Zero timestamp is replaced by 1.
+	if got := nextSendTimestamp(0, 0, 60); got != 1 {
+		t.Fatalf("zero ts=%d want 1", got)
+	}
+}
+
+func TestBargeInVadInAutoAndManual(t *testing.T) {
+	env := newTestEnv(t, func(c *config.Config) { c.Chat.BargeIn = "vad" })
+	release := make(chan struct{})
+	env.llm.set(func(ctx context.Context, msgs []llm.Message, onDelta func(string)) (string, error) {
+		onDelta("Answer.")
+		select {
+		case <-release:
+			return "Answer.", nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	})
+	env.hello("opus")
+	waitFor(t, env.out.jsonCh, "hello reply", func(m map[string]any) bool { return m["type"] == "hello" })
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "first"})
+	waitFor(t, env.out.jsonCh, "sentence_start", func(m map[string]any) bool {
+		return m["type"] == "tts" && m["state"] == "sentence_start"
+	})
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "second"})
+	waitUntil(t, "second turn active", func() bool { return env.llm.callCount() == 2 })
+	if env.sess.CurrentTurnID() != 2 {
+		t.Fatalf("currentTurnID=%d want 2", env.sess.CurrentTurnID())
+	}
+	close(release)
+	env.waitTurnIdle(t)
+
+	// Manual mode ignores barge-in even with vad.
+	env2 := newTestEnv(t, func(c *config.Config) { c.Chat.BargeIn = "vad" })
+	rel2 := make(chan struct{})
+	env2.llm.set(func(ctx context.Context, msgs []llm.Message, onDelta func(string)) (string, error) {
+		onDelta("Manual answer.")
+		select {
+		case <-rel2:
+			return "Manual answer.", nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	})
+	env2.hello("opus")
+	waitFor(t, env2.out.jsonCh, "hello reply", func(m map[string]any) bool { return m["type"] == "hello" })
+	env2.sendJSON(map[string]any{"type": "listen", "state": "start", "mode": "manual"})
+	env2.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "first"})
+	waitFor(t, env2.out.jsonCh, "sentence_start", func(m map[string]any) bool {
+		return m["type"] == "tts" && m["state"] == "sentence_start"
+	})
+	env2.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "second"})
+	time.Sleep(100 * time.Millisecond)
+	if env2.llm.callCount() != 1 {
+		t.Fatalf("manual must ignore vad barge-in, calls=%d", env2.llm.callCount())
+	}
+	close(rel2)
+	env2.waitTurnIdle(t)
+}
+
+func TestVADShortPCMFramesNotTruncated(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.hello("pcm")
+	waitFor(t, env.out.jsonCh, "hello reply", func(m map[string]any) bool { return m["type"] == "hello" })
+	// 8-sample voiced frames (<16 samples would truncate durMS to 0 with ms math).
+	loud := make([]int16, 8)
+	for i := range loud {
+		loud[i] = 12000
+	}
+	loudBytes := audio.Int16ToBytes(loud)
+	for i := 0; i < 400; i++ { // 3200 samples > 3*960
+		env.sess.EnqueueAudio(loudBytes)
+		if i%8 == 7 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	silence := audio.Int16ToBytes(make([]int16, 960))
+	for i := 0; i < 10; i++ {
+		env.sess.EnqueueAudio(silence)
+		time.Sleep(time.Millisecond)
+	}
+	waitUntil(t, "asr called for short frames", func() bool { return env.asr.callCount() >= 1 })
+}
+
+func TestServerAECNotActivatedWithoutTimestamp(t *testing.T) {
+	env := newTestEnv(t, func(c *config.Config) { c.Audio.AEC.Enabled = true })
+	env.hello("opus") // WS v1, aec feature false -> not active
+	waitFor(t, env.out.jsonCh, "hello reply", func(m map[string]any) bool { return m["type"] == "hello" })
+	if env.sess.serverAECActive {
+		t.Fatal("AEC must not activate without timestamp transport and features.aec")
+	}
 }
 
 func TestProviderErrorsDegrade(t *testing.T) {

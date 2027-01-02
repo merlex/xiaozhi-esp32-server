@@ -87,6 +87,7 @@ type Config struct {
 	Server        ServerConfig        `yaml:"server"`
 	Admin         AdminConfig         `yaml:"admin"`
 	Chat          ChatConfig          `yaml:"chat"`
+	Audio         AudioConfig         `yaml:"audio"`
 	VAD           VADConfig           `yaml:"vad"`
 	ASR           ASRConfig           `yaml:"asr"`
 	LLM           LLMConfig           `yaml:"llm"`
@@ -100,11 +101,12 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	HTTPListen     string     `yaml:"http_listen"`
-	WSListen       string     `yaml:"ws_listen"`
-	PublicWSURL    string     `yaml:"public_ws_url"`
-	TimezoneOffset int        `yaml:"timezone_offset"`
-	Auth           AuthConfig `yaml:"auth"`
+	HTTPListen        string     `yaml:"http_listen"`
+	WSListen          string     `yaml:"ws_listen"`
+	PublicWSURL       string     `yaml:"public_ws_url"`
+	TimezoneOffset    int        `yaml:"timezone_offset"`
+	WSProtocolVersion int        `yaml:"ws_protocol_version"` // 1 | 2 | 3
+	Auth              AuthConfig `yaml:"auth"`
 }
 
 type AuthConfig struct {
@@ -127,7 +129,7 @@ func (a AuthConfig) HasAllowedDevice(deviceID string) bool {
 type ChatConfig struct {
 	SystemPrompt       string   `yaml:"system_prompt"`
 	CleanTTSText       bool     `yaml:"clean_tts_text"` // strip emoji/markdown/stage directions before TTS and in assistant history
-	BargeIn            string   `yaml:"barge_in"`       // asr | none
+	BargeIn            string   `yaml:"barge_in"`       // asr | vad | none
 	AbortLateWindow    Duration `yaml:"abort_late_window"`
 	IdleTimeout        Duration `yaml:"idle_timeout"`
 	ASRTimeout         Duration `yaml:"asr_timeout"`
@@ -137,6 +139,20 @@ type ChatConfig struct {
 	MaxHistoryChars    int      `yaml:"max_history_chars"`
 	HistoryDir         string   `yaml:"history_dir"`
 	RegistryFile       string   `yaml:"registry_file"`
+}
+
+type AudioConfig struct {
+	OutputSampleRate int       `yaml:"output_sample_rate"` // 16000 | 24000
+	FrameDurationMS  int       `yaml:"frame_duration_ms"`  // 20 | 40 | 60
+	OpusBitrate      int       `yaml:"opus_bitrate"`       // 0 (auto) | 6000..128000
+	AEC              AECConfig `yaml:"aec"`
+}
+
+type AECConfig struct {
+	Enabled        bool    `yaml:"enabled"`
+	FilterLengthMS int     `yaml:"filter_length_ms"` // 64..512
+	StepSize       float64 `yaml:"step_size"`        // (0, 1.0]
+	SuppressDB     float64 `yaml:"suppress_db"`      // 0..40
 }
 
 type VADConfig struct {
@@ -324,10 +340,11 @@ type LogConfig struct {
 func Default() *Config {
 	return &Config{
 		Server: ServerConfig{
-			HTTPListen:     "0.0.0.0:8003",
-			WSListen:       "0.0.0.0:8000",
-			TimezoneOffset: 8,
-			Auth:           AuthConfig{ExpireSeconds: 2592000},
+			HTTPListen:        "0.0.0.0:8003",
+			WSListen:          "0.0.0.0:8000",
+			TimezoneOffset:    8,
+			WSProtocolVersion: 1,
+			Auth:              AuthConfig{ExpireSeconds: 2592000},
 		},
 		Admin: AdminConfig{
 			SettingsFile: "data/admin/settings.yaml",
@@ -345,6 +362,17 @@ func Default() *Config {
 			MaxHistoryChars:    4000,
 			HistoryDir:         "data/devices",
 			RegistryFile:       "data/devices/registry.json",
+		},
+		Audio: AudioConfig{
+			OutputSampleRate: 16000,
+			FrameDurationMS:  60,
+			OpusBitrate:      0,
+			AEC: AECConfig{
+				Enabled:        false,
+				FilterLengthMS: 128,
+				StepSize:       0.4,
+				SuppressDB:     18,
+			},
 		},
 		VAD: VADConfig{
 			Provider: "energy",
@@ -523,8 +551,31 @@ func (c *Config) Validate() error {
 	if c.Server.Auth.Enabled && strings.TrimSpace(c.Server.Auth.Secret) == "" {
 		return fmt.Errorf("server.auth.secret is required when server.auth.enabled is true")
 	}
-	if c.Chat.BargeIn != "asr" && c.Chat.BargeIn != "none" {
-		return fmt.Errorf("chat.barge_in must be \"asr\" or \"none\", got %q", c.Chat.BargeIn)
+	if c.Chat.BargeIn != "asr" && c.Chat.BargeIn != "vad" && c.Chat.BargeIn != "none" {
+		return fmt.Errorf("chat.barge_in must be \"asr\", \"vad\" or \"none\", got %q", c.Chat.BargeIn)
+	}
+	if c.Server.WSProtocolVersion != 1 && c.Server.WSProtocolVersion != 2 && c.Server.WSProtocolVersion != 3 {
+		return fmt.Errorf("server.ws_protocol_version must be 1, 2 or 3, got %d", c.Server.WSProtocolVersion)
+	}
+	if c.Audio.OutputSampleRate != 16000 && c.Audio.OutputSampleRate != 24000 {
+		return fmt.Errorf("audio.output_sample_rate must be 16000 or 24000, got %d", c.Audio.OutputSampleRate)
+	}
+	if c.Audio.FrameDurationMS != 20 && c.Audio.FrameDurationMS != 40 && c.Audio.FrameDurationMS != 60 {
+		return fmt.Errorf("audio.frame_duration_ms must be 20, 40 or 60, got %d", c.Audio.FrameDurationMS)
+	}
+	if c.Audio.OpusBitrate != 0 && (c.Audio.OpusBitrate < 6000 || c.Audio.OpusBitrate > 128000) {
+		return fmt.Errorf("audio.opus_bitrate must be 0 or 6000..128000, got %d", c.Audio.OpusBitrate)
+	}
+	if c.Audio.AEC.Enabled {
+		if c.Audio.AEC.FilterLengthMS < 64 || c.Audio.AEC.FilterLengthMS > 512 {
+			return fmt.Errorf("audio.aec.filter_length_ms must be 64..512, got %d", c.Audio.AEC.FilterLengthMS)
+		}
+		if c.Audio.AEC.StepSize <= 0 || c.Audio.AEC.StepSize > 1.0 {
+			return fmt.Errorf("audio.aec.step_size must be in (0, 1.0], got %v", c.Audio.AEC.StepSize)
+		}
+		if c.Audio.AEC.SuppressDB < 0 || c.Audio.AEC.SuppressDB > 40 {
+			return fmt.Errorf("audio.aec.suppress_db must be 0..40, got %v", c.Audio.AEC.SuppressDB)
+		}
 	}
 	if c.Chat.AbortLateWindow.D() < 0 {
 		return fmt.Errorf("chat.abort_late_window must be non-negative")

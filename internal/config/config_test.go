@@ -40,6 +40,15 @@ chat:
 	if cfg.Chat.BargeIn != "asr" {
 		t.Fatalf("default barge_in=%q", cfg.Chat.BargeIn)
 	}
+	if cfg.Server.WSProtocolVersion != 1 {
+		t.Fatalf("default ws_protocol_version=%d", cfg.Server.WSProtocolVersion)
+	}
+	if cfg.Audio.OutputSampleRate != 16000 || cfg.Audio.FrameDurationMS != 60 || cfg.Audio.OpusBitrate != 0 {
+		t.Fatalf("unexpected audio defaults: %+v", cfg.Audio)
+	}
+	if cfg.Audio.AEC.Enabled || cfg.Audio.AEC.FilterLengthMS != 128 || cfg.Audio.AEC.StepSize != 0.4 || cfg.Audio.AEC.SuppressDB != 18 {
+		t.Fatalf("unexpected audio.aec defaults: %+v", cfg.Audio.AEC)
+	}
 	if !cfg.MQTTUDP.UDPProbe.Enabled {
 		t.Fatalf("default udp_probe.enabled must be true")
 	}
@@ -58,6 +67,16 @@ func TestValidateErrors(t *testing.T) {
 		want string
 	}{
 		{"barge_in", "chat:\n  barge_in: voice\n", "barge_in"},
+		{"ws_protocol_version_zero", "server:\n  ws_protocol_version: 0\n", "ws_protocol_version"},
+		{"ws_protocol_version_bad", "server:\n  ws_protocol_version: 4\n", "ws_protocol_version"},
+		{"audio_rate_zero", "audio:\n  output_sample_rate: 0\n", "output_sample_rate"},
+		{"audio_rate_bad", "audio:\n  output_sample_rate: 48000\n", "output_sample_rate"},
+		{"audio_frame_zero", "audio:\n  frame_duration_ms: 0\n", "frame_duration_ms"},
+		{"audio_frame_bad", "audio:\n  frame_duration_ms: 30\n", "frame_duration_ms"},
+		{"audio_bitrate_bad", "audio:\n  opus_bitrate: 1000\n", "opus_bitrate"},
+		{"audio_aec_filter_zero", "audio:\n  aec:\n    enabled: true\n    filter_length_ms: 0\n", "filter_length_ms"},
+		{"audio_aec_step_zero", "audio:\n  aec:\n    enabled: true\n    step_size: 0\n", "step_size"},
+		{"audio_aec_suppress_bad", "audio:\n  aec:\n    enabled: true\n    suppress_db: 41\n", "suppress_db"},
 		{"auth_no_secret", "server:\n  auth:\n    enabled: true\n", "auth.secret"},
 		{"vad_provider", "vad:\n  provider: silero\n", "vad.provider"},
 		{"asr_provider", "asr:\n  provider: whisper\n", "asr.provider"},

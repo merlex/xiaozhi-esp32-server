@@ -23,7 +23,7 @@
 {
   "server_time": {"timestamp": 1766500000000, "timezone_offset": 480},
   "firmware": {"version": "1.0.0", "url": ""},
-  "websocket": {"url": "ws://host:8000/xiaozhi/v1/", "token": "..."}
+  "websocket": {"url": "ws://host:8000/xiaozhi/v1/", "token": "...", "version": 1}
 }
 ```
 
@@ -44,9 +44,11 @@
 }
 ```
 
+`websocket.version` всегда передаётся явно (`1`, `2` или `3` из `server.ws_protocol_version`, дефолт `1`), чтобы откат устройства в NVS с v2/v3 на v1 работал корректно. Сервер `/xiaozhi/v1/` принимает все три версии независимо от значения в OTA.
+
 `mac_safe` — `device-id`, в котором `:` заменено на `_`; `model_safe` — `device-model`, где `:` и пробел заменены на `_`.
 Пароль MQTT подписывается при непустом `mqttudp.signature_key` **независимо** от `server.auth.enabled`.
-Для отображения в админ-панели сервер сохраняет в `device.Registry` только **фактически переданные** в OTA модель и версию прошивки (значения по умолчанию `"default"`/`"0.0.0"` в реестр не записываются), не увеличивая счётчик сессий; при `mqttudp.enabled: true` используется ключ `mac_safe` для корреляции с MQTT+UDP-сессиями. Из `hello` сохраняются только согласованные `audio_params` и флаги `features` (`aec`, `mcp`, `udp_probe`), без сырых payload и секретов. Wire-формат сообщений не изменён.
+Для отображения в админ-панели сервер сохраняет в `device.Registry` только **фактически переданные** в OTA модель и версию прошивки (значения по умолчанию `"default"`/`"0.0.0"` в реестр не записываются), не увеличивая счётчик сессий; при `mqttudp.enabled: true` используется ключ `mac_safe` для корреляции с MQTT+UDP-сессиями. Из `hello` сохраняются только согласованные `audio_params`, `ws_protocol_version` (для WebSocket) и флаги `features` (`aec`, `mcp`, `udp_probe`), без сырых payload и секретов. Wire-формат сообщений не изменён.
 
 Токен WebSocket (upstream HMAC, не JWT):
 
@@ -58,7 +60,7 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 
 ## 2. WebSocket `/xiaozhi/v1/`
 
-Заголовки/query: `device-id` (обязателен), `client-id`, `authorization: Bearer <token>`.
+Заголовки/query: `device-id` (обязателен), `client-id`, `authorization: Bearer <token>`, `Protocol-Version` (`1|2|3`; заголовок приоритетно, query `Protocol-Version`/`protocol-version`). Невалидное значение → HTTP `400`.
 Проверка auth: если `allowed_devices` непуст и устройство в списке — доступ без токена; иначе нужен валидный токен (подпись + срок `expire_seconds`, по умолчанию 30 дней).
 
 Лимиты: JSON ≤ 64 КиБ; бинарный фрейм `opus` ≤ 8 КиБ; `pcm` ≤ 32000 байт (нечётный хвост обрезается, превышение — дроп).
@@ -80,7 +82,9 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
  "audio_params":{"format":"opus","sample_rate":16000,"channels":1,"frame_duration":60}}
 ```
 
-Формат `pcm` эхом возвращается как `pcm` (PCM s16le 16 кГц моно). До `hello` остальные сообщения игнорируются.
+Версия WebSocket согласуется по `Protocol-Version` и `hello.version`: при расхождении или значении вне `{1,2,3}` сервер отправляет `{"type":"error","message":"unsupported websocket protocol version"}` и закрывает сессию; отсутствие обоих → v1. Ответ содержит согласованную версию в `version`. Формат `pcm` эхом возвращается как `pcm` (вход s16le 16 кГц моно; выход 16 или 24 кГц согласно `audio.output_sample_rate`). В `hello.audio_params` сервер возвращает согласованные `sample_rate` (`16000|24000`) и `frame_duration` (`20|40|60`) из `audio.*`. До `hello` остальные сообщения игнорируются.
+
+Бинарные фреймы: v1 — сырой payload; v2 — 16-байтный BE заголовок `BinaryProtocol2` (`version=2, type, reserved, timestamp, payload_size`); v3 — 4-байтный BE `BinaryProtocol3` (`type, reserved, payload_size`). На входе `type=0` — Opus-аудио (в v2 с `timestamp`), `type=1` — JSON (лимит `MaxJSONBytes`), неизвестные `type` дропаются. На выходе сервер всегда шлёт `type=0`; JSON всегда текстовыми фреймами.
 
 ### Сообщения сервер → устройство
 
@@ -89,7 +93,7 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 - `{"type":"tts","state":"start|sentence_start|stop","session_id":"...","text":"..."}` (сообщение `tts start` отправляется сразу после `stt`, до первого `sentence_start`; прошивка принимает аудио-кадры только после него)
 - `{"type":"pong","timestamp":"YYYY-MM-DD HH:MM:SS"}`
 - `{"type":"error","message":"..."}`
-- бинарные фреймы: `opus` — пакеты SILK WB 16 кГц/60 мс (960 сэмплов), `pcm` — 1920 байт (60 мс s16le 16 кГц). Отправка с темпом 60 мс/кадр (первые 2 кадра — немедленный бурст).
+- бинарные фреймы: `opus` — пакеты SILK WB 16 кГц или SWB CELT 24 кГц с длительностью `audio.frame_duration_ms` (20/40/60 мс; для 24 кГц 40/60 мс используется RFC 6716 Code 2/Code 3), `pcm` — s16le с согласованными частотой и длительностью кадра. Темп отправки соответствует `frame_duration` (первые 2 кадра — немедленный бурст). В WS v2 в каждом исходящем кадре передаётся строго монотонный ненулевой `timestamp` (мс); в MQTT+UDP — в заголовке UDP-пакета.
 
 Порядок сообщений при ответе: `stt` → `tts start` (сразу после `stt`, до первого предложения) → для каждого предложения `tts sentence_start` + бинарные аудио-кадры → `tts stop`. Прошивка xiaozhi-esp32 переходит в состояние `speaking` и начинает принимать TTS-аудио только после `{"type":"tts","state":"start"}`; без этого сообщения бинарные кадры игнорируются устройством. При `abort`/barge-in или ошибке провайдера сервер отправляет `tts stop`, даже если `tts start` уже был отправлен.
 
@@ -106,7 +110,13 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 
 - Вход `opus`: Opus-пакет 16 кГц (ожидается 60 мс = 960 сэмплов), декодируется `pion/opus`.
 - Вход `pcm`: сырой s16le 16 кГц моно; в `manual`-режиме накапливается до `listen stop`, в `auto/realtime` — VAD-сегментация.
-- VAD: энергетический детектор (средняя |амплитуда| ≥ `vad.energy.threshold`); начало речи — `speech_frames` подряд voiced-кадров; конец — `silence_frames` подряд тишины; `pre_roll_frames` кадров до начала речи включаются в реплику; минимум `min_utterance_ms`.
+- VAD: энергетический детектор (средняя |амплитуда| ≥ `vad.energy.threshold`); пороги `speech_frames`/`silence_frames`/`pre_roll_frames` считаются в сэмплах (шаг 60 мс = 960 сэмплов @ 16 кГц), поэтому входящие кадры 20/40 мс и короткие PCM-кадры не укорачивают окна; `min_utterance_ms` — минимальная длина реплики.
+
+### Real-time, серверный AEC и barge-in
+
+- `listen.mode: "realtime"` означает full-duplex прослушивание (в отличие от `auto`/`manual`).
+- Серверный AEC (`audio.aec.enabled: true`) активируется только при `listen.mode: "realtime"`, `features.aec: true` в `hello` и наличии timestamp в транспорте (WS v2 или MQTT+UDP). На WS v1/v3 пишется `warn` и AEC не включается. Чистый Go частотно-доменный PBFDAF/MDF адаптивный фильтр (radix-2 FFT, блоки 64 сэмпла = 4 мс) синхронизируется по timestamp с референсным 16 кГц PCM воспроизведённых кадров; `audio.aec.filter_length_ms` (64..512), `step_size`, `suppress_db`.
+- `chat.barge_in: "asr"` (дефолт) — ASR-barge-in в `auto`/`realtime`; `chat.barge_in: "vad"` дополнительно прерывает активный ход в `realtime` сразу при переходе VAD в речь (`aborted`, reason `vad_barge_in`) и ведёт себя как `asr` для `listen detect`/ASR-результатов; `chat.barge_in: "none"` отключает barge-in; `manual` всегда игнорирует barge-in.
 
 ## 3. Состояние реплик, abort и barge-in
 
@@ -122,7 +132,7 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 - Для онлайн-радио (`Q14=B`) сервер после TTS-ответа LLM без промежуточного `tts stop` отправляет `tts sentence_start` с названием станции и стримит 60 мс кадры Opus/PCM; `tts stop` отправляется по завершении, ошибке, `max_minutes` или отмене потока.
 - Режим «Hi ESP → тишина → команда» для WHA103 требует прошивки с `CONFIG_WAKE_WORD_DETECTION_IN_SPEAKING=y` и моделью `wn9s_hiesp`. Во время радио прошивка пытается распознавать фразу локально, сохраняя uplink выключенным; при срабатывании отправляет существующий `abort` с `reason: wake_word_detected`, очищает буфер воспроизведения и переходит к обычному `listen start`. Пользователь произносит команду после popup/индикации Listening. В фазе радио сервер уже отменяет ход по этому abort; `chat.barge_in: none` можно сохранить. Одна настройка `barge_in: asr` не включает микрофон прошивки при playback. Постоянное распознавание «стоп» поверх радио/AEC в этот режим не входят. Акустическая проверка на WHA103 выявила насыщение микрофона при громком радио и отсутствие надёжного срабатывания Hi ESP; надёжный fallback — кнопка: она отправляет `abort`, останавливает поток, после чего следующая голосовая команда распознаётся обычным ASR.
 - ASR-barge-in (`chat.barge_in: "asr"`, по умолчанию; режим не `manual`): новая распознанная реплика при `currentTurnID != 0` отменяет текущую реплику (очереди, `tts stop`) и запускает новую. В `manual` или `barge_in: "none"` новая реплика во время активной игнорируется.
-- `features.aec` логируется, но в MVP не включает VAD-abort (серверный AEC вне MVP). Поэтому эхо TTS, не распознанное как новая речь, не прерывает ответ.
+- `barge_in: "vad"` (opt-in) в `listen.mode: "realtime"` включает VAD-barge-in: при `features.aec: true` и активном transport timestamp (WS v2 или MQTT+UDP) сервер может применять чистый Go серверный AEC (`audio.aec.enabled: true`), либо эхо подавляет device-AEC прошивки (`CONFIG_USE_DEVICE_AEC`). Без AEC/features VAD-эхо TTS может ложно прерывать ответ — используйте `chat.barge_in: "asr"` или `none`. `features.aec` логируется и сохраняется в реестре устройств.
 
 ## 4. MQTT+UDP
 

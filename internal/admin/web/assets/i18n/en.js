@@ -96,6 +96,7 @@ export const en = {
     'config.sec.server': 'Server (server)',
     'config.sec.admin': 'Admin panel (admin)',
     'config.sec.chat': 'Dialog (chat)',
+    'config.sec.audio': 'Audio & AEC (audio)',
     'config.sec.vad': 'VAD (vad)',
     'config.sec.asr': 'Speech recognition (asr)',
     'config.sec.llm': 'Language model (llm)',
