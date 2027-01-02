@@ -14,12 +14,21 @@ cmd/xiaozhi-go ── internal/app
         ┌─────────────────────┴─────────────────────────┐
         ▼                                               ▼
   internal/session (на сессию)                 провайдеры (stateless)
-    ├── internal/audio (pion/opus, PCM, resample)  ├── internal/asr (openai_http, funasr_ws)
+    ├── internal/audio (pion/opus, PCM, resample, Ogg Opus muxer) ├── internal/asr (openai_http, funasr_ws)
     ├── internal/aec (RefBuffer + pure-Go PBFDAF/MDF, FFT, 64-sample blocks)
-    ├── internal/vad (energy)                      ├── internal/llm (OpenAI-compatible SSE)
-    ├── internal/dialog (splitter, JSONL)          └── internal/tts (edge, openai)
+    ├── internal/vad (energy)                                     ├── internal/llm (OpenAI-compatible SSE)
+    ├── internal/dialog (splitter, emotion, clean, JSONL)         └── internal/tts (edge, openai)
+    ├── internal/glyphs (pure-Go CBIN v1 loader)
+    ├── internal/notify (bounded in-memory TTL clip store)
     └── internal/protocol
 ```
+
+## Push-команды и уведомления устройства
+
+- `internal/app/device_control.go` маршрутизирует `notify`, `alert`, `system`, `custom` и `emotion` (`POST /admin/api/devices/{id}/...`): если аутентифицированный MQTT-клиент устройства подключён (`mqttbroker.Hooks.OnConnect`/`OnSubscribe`, неявная подписка на `devices/p2p/<mac_safe>` при `CONNECT` как в `xiaozhi-mqtt-gateway`, регистронезависимый `ClientsByMacSafe`, `mqttudp.PublishToDevice`), сообщение публикуется один раз по MQTT (работает и для idle MQTT без UDP-сессии, и для активной MQTT+UDP сессии без дублирования); иначе отправляется в активные WS-сессии через `sessionreg.SendToDevice` → `Session.SendControlJSON`.
+- Поиск в `sessionreg`, `device.Registry` и `App.Devices()`/`DeviceDetail()` нормализует `:` и `_` без учёта регистра. Поле `online` остаётся `len(active_sessions) > 0`, а `mqtt_connected` передаётся отдельно.
+- `notify` с `text` синтезируется через `deps.TTS`, упаковывается в mono Ogg Opus (`internal/audio/ogg.go`) и сохраняется в ограниченный in-memory TTL-кэш `internal/notify/store.go` (без фоновых горутин); раздача идёт по `GET|HEAD /xiaozhi/notify/<64 hex>.ogg`.
+- `internal/glyphs` лениво загружает CBIN v1 шарды из `glyph_push.manifests` (symlink-safe через `os.OpenRoot`/`filepath.EvalSymlinks` и лимит 64 МиБ на шард) и прикрепляет `glyph_push` к `stt` и `tts.sentence_start` на WS и MQTT+UDP.
 
 ## Жизненный цикл сессии
 

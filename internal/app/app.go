@@ -19,6 +19,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/mcp"
 	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
 	"github.com/merlex/xiaozhi-esp32-server/internal/mqttudp"
+	"github.com/merlex/xiaozhi-esp32-server/internal/notify"
 	"github.com/merlex/xiaozhi-esp32-server/internal/observability"
 	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
 	"github.com/merlex/xiaozhi-esp32-server/internal/server"
@@ -42,6 +43,8 @@ type App struct {
 	devices         *device.Registry
 	history         *dialog.Store
 	obs             *observability.Collector
+	notifyStore     *notify.Store
+	notifySem       chan struct{}
 	httpSrv         *server.HTTP
 	wsSrv           *server.WS
 	mqttSvc         *mqttudp.Service
@@ -91,6 +94,14 @@ func New(configPath string) (*App, error) {
 		return nil, err
 	}
 	prov := xruntime.NewProvider(deps)
+	notifyStore := notify.NewStore(func() notify.Limits {
+		c := prov.Get().Cfg.Notify
+		return notify.Limits{
+			TTL:      c.TTL.D(),
+			MaxClips: c.MaxClips,
+			MaxBytes: c.MaxBytes,
+		}
+	})
 	a := &App{
 		configPath:      configPath,
 		logger:          logger,
@@ -101,6 +112,8 @@ func New(configPath string) (*App, error) {
 		devices:         devices,
 		history:         history,
 		obs:             obs,
+		notifyStore:     notifyStore,
+		notifySem:       make(chan struct{}, maxNotifyConcurrency),
 		loaded:          loaded,
 		startupSnapshot: buildStartupSnapshot(cfg, loaded.SettingsPath),
 	}
@@ -111,7 +124,7 @@ func New(configPath string) (*App, error) {
 	if cfg.AdminEnabled() {
 		adminH = admin.New(cfg.Admin.Token, a, logger)
 	}
-	a.httpSrv = server.NewHTTP(prov, adminH, logger)
+	a.httpSrv = server.NewHTTP(prov, adminH, notifyStore, logger)
 	a.wsSrv = server.NewWS(prov, logger)
 	return a, nil
 }
@@ -204,6 +217,13 @@ func (a *App) Status() map[string]any {
 		onlineSet[s.DeviceID] = struct{}{}
 	}
 	snap["online_devices"] = len(onlineSet)
+	mqttSet := map[string]bool{}
+	if a.mqttSvc != nil {
+		for ms := range a.mqttSvc.ConnectedMacSafes() {
+			mqttSet[sessionreg.NormalizeDeviceID(ms)] = true
+		}
+	}
+	snap["mqtt_connected_devices"] = len(mqttSet)
 	snap["known_devices"] = len(a.devices.List())
 	snap["dropped_events"] = a.obs.DroppedEvents()
 	snap["dropped_aggregates"] = a.obs.DroppedAggregates()
@@ -213,6 +233,7 @@ func (a *App) Status() map[string]any {
 type deviceSummary struct {
 	device.Info
 	Online         bool `json:"online"`
+	MQTTConnected  bool `json:"mqtt_connected"`
 	ActiveSessions int  `json:"active_sessions"`
 }
 
@@ -220,15 +241,37 @@ func (a *App) Devices() any {
 	devs := a.devices.List()
 	sessByDev := map[string]int{}
 	for _, s := range a.sessions.List() {
-		sessByDev[s.DeviceID]++
+		sessByDev[sessionreg.NormalizeDeviceID(s.DeviceID)]++
+	}
+	mqttSet := map[string]bool{}
+	if a.mqttSvc != nil {
+		for ms := range a.mqttSvc.ConnectedMacSafes() {
+			mqttSet[sessionreg.NormalizeDeviceID(ms)] = true
+		}
 	}
 	out := make([]deviceSummary, 0, len(devs))
+	seen := make(map[string]bool, len(devs))
 	for _, d := range devs {
-		n := sessByDev[d.DeviceID]
+		norm := sessionreg.NormalizeDeviceID(d.DeviceID)
+		seen[norm] = true
+		n := sessByDev[norm]
+		mqttConn := mqttSet[norm]
 		out = append(out, deviceSummary{
 			Info:           d,
 			Online:         n > 0,
+			MQTTConnected:  mqttConn,
 			ActiveSessions: n,
+		})
+	}
+	for ms := range mqttSet {
+		norm := sessionreg.NormalizeDeviceID(ms)
+		if seen[norm] {
+			continue
+		}
+		out = append(out, deviceSummary{
+			Info:          device.Info{DeviceID: ms},
+			Online:        sessByDev[norm] > 0,
+			MQTTConnected: true,
 		})
 	}
 	return out
@@ -237,7 +280,8 @@ func (a *App) Devices() any {
 func (a *App) DeviceDetail(deviceID string) (any, bool) {
 	info, ok := a.devices.Get(deviceID)
 	active := a.sessions.ByDevice(deviceID)
-	if !ok && len(active) == 0 {
+	mqttConn := a.hasMQTTClient(deviceID)
+	if !ok && len(active) == 0 && !mqttConn {
 		return nil, false
 	}
 	if !ok {
@@ -246,6 +290,7 @@ func (a *App) DeviceDetail(deviceID string) (any, bool) {
 	return map[string]any{
 		"device":          info,
 		"online":          len(active) > 0,
+		"mqtt_connected":  mqttConn,
 		"active_sessions": active,
 	}, true
 }

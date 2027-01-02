@@ -261,8 +261,11 @@ Supported `type` values:
 | `mcp.*` (except `allow_private_endpoints`, `allowed_private_hosts`), `tools.*` (except `search.allow_private_endpoints`, `search.allowed_private_hosts`), `media.*` (except `allow_private_streams`) | `new_sessions` | Yes (stdio servers read-only per Q3) |
 | `mcp.allow_private_endpoints`, `mcp.allowed_private_hosts`, `tools.search.allow_private_endpoints`, `tools.search.allowed_private_hosts`, `media.allow_private_streams` | `new_sessions` | No (base YAML security policy only) |
 | `asr.*`, `llm.*`, `tts.*`, `audio.*`, `chat.system_prompt`, `chat.barge_in`, `chat.clean_tts_text`, `chat.abort_late_window`, `chat.idle_timeout`, `chat.*_timeout`, `chat.max_history_*`, `vad.*`, `log.format`, `server.ws_protocol_version` | `new_sessions` | No (read-only in v1 per Q1; reload via YAML) |
-| `log.level` | `immediate_global` | No (read-only in v1 per Q1; hot-reloadable via YAML) |
-| `server.*` (кроме `server.ws_protocol_version`), `admin.*`, `mqttudp.*`, `chat.history_dir`, `chat.registry_file`, `observability.*` | `restart_required` | No (startup-captured snapshot) |
+| `log.level`, `server.public_http_url`, `notify.*` | `immediate_global` | No (read-only in v1; hot-reloadable via YAML) |
+| `chat.emotions.enabled`, `chat.wake_word.*`, `glyph_push.*` | `new_sessions` | No (read-only in v1; reload via YAML) |
+| `server.*` (кроме `server.ws_protocol_version` и `server.public_http_url`), `admin.*`, `mqttudp.*`, `chat.history_dir`, `chat.registry_file`, `observability.*` | `restart_required` | No (startup-captured snapshot) |
+
+> **Note:** Paths configured in `glyph_push.manifests` are not secrets and are visible to authenticated admins in `GET /admin/api/config`.
 
 ---
 
@@ -281,8 +284,19 @@ Supported `type` values:
 
 ## 5. Devices Endpoints
 
-- `GET /admin/api/devices`: returns array of known device summaries enriched with `online` (`len(active_sessions) > 0`), `active_sessions` count, and observed metadata.
-- `GET /admin/api/devices/{id}`: returns full device card (`device`, `online`, `active_sessions` with `config_revision`, `missing_fields` note semantics) or `404 Not Found`.
+- `GET /admin/api/status`: includes `mqtt_connected_devices` (count of authenticated MQTT P2P clients, including idle devices without an active audio session).
+- `GET /admin/api/devices`: returns array of known device summaries enriched with `online` (`len(active_sessions) > 0`), `mqtt_connected` (authenticated MQTT client connected for P2P routing on `devices/p2p/<mac_safe>`, even without explicit `SUBSCRIBE` or UDP session), `active_sessions` count, and observed metadata (`capabilities.glyph_push`, `text_font`).
+- `GET /admin/api/devices/{id}`: returns full device card (`device`, `online`, `mqtt_connected`, `active_sessions` with `config_revision`) or `404 Not Found`. Device ID lookup normalizes `:` and `_` case-insensitively.
+- `POST /admin/api/devices/{id}/notify` (body ≤ 64 KiB): disabled entirely (`400 Bad Request`) when `notify.enabled: false`. Sends `{"type":"notify","audio_url":"...","subtitles":[...]}` to an online device (idle MQTT preferred if connected, otherwise WebSocket — never duplicated). Accepts **exactly one** of:
+  - external `audio_url` (`http|https`, no userinfo) + optional `subtitles` (`start_ms >= 0`, non-empty `text`);
+  - `text` (≤ 1000 runes, no `subtitles`) — synthesized via TTS (overall synthesis deadline) into mono Ogg Opus and served temporarily at `GET|HEAD /xiaozhi/notify/<64 hex>.ogg` (`Content-Type: audio/ogg`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `405` on other methods).
+  Returns `200 OK` with `{"ok":true,"delivered":true,"transport":"mqtt|websocket","audio_url":"...","expires_at":"...","warning":"..."}` (`expires_at` only for synthesized clips; `warning` only when `force: true` overrides busy state). Returns `409 Conflict` (`{"error":"...","busy":true}`) if the device is in an active voice turn (`thinking`/`speaking`) unless `"force": true`; `404` if offline (or session has no WS sender and no MQTT client); `413` if clip exceeds `notify.max_clip_bytes`; `429` if concurrent synthesis cap is reached; `502` on TTS synthesis error.
+- `POST /admin/api/devices/{id}/alert`: requires non-empty strings `status` (≤ 128 runes), `message` (≤ 512 runes), `emotion` (≤ 64 runes, trimmed and lowercased).
+- `POST /admin/api/devices/{id}/system`: allows only `{"command":"reboot"}`.
+- `POST /admin/api/devices/{id}/custom`: requires JSON object `payload` (≤ 16 KiB).
+- `POST /admin/api/devices/{id}/emotion`: requires canonical `emotion` (one of 21 `noto_emoji.h` emotions).
+
+Push commands emit sanitized `device_command` audit events (`stage: "transport"`) without notification text, alert messages, or `custom.payload` bodies.
 
 ---
 
@@ -292,7 +306,7 @@ Supported `type` values:
 
 Query params:
 - `from`, `to` (RFC3339 or unix milliseconds; default: last 24h)
-- `device_id`, `session_id`, `level` (`info|warn|error`), `kind` (`session_connect|session_disconnect|turn_start|turn_finish|turn_abort|stage_error|tool_call|radio_start|radio_stop|radio_error|config_change`)
+- `device_id`, `session_id`, `level` (`info|warn|error`), `kind` (`session_connect|session_disconnect|turn_start|turn_finish|turn_abort|stage_error|tool_call|radio_start|radio_stop|radio_error|config_change|device_command|wake_word`)
 - `limit` (1..200, default 50)
 - `cursor` (opaque pagination cursor)
 

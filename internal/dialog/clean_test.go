@@ -72,3 +72,12 @@ func TestCleanForTTSWhitespaceAndEmpty(t *testing.T) {
 		t.Errorf("punctuation changed: %q", got)
 	}
 }
+
+func TestCleanForTTSEmotionTags(t *testing.T) {
+	if got := CleanForTTS("[emotion:happy] Привет!"); got != "Привет!" {
+		t.Errorf("CleanForTTS emotion tag = %q", got)
+	}
+	if got := CleanForTTS("[emotion:happy]"); got != "" {
+		t.Errorf("CleanForTTS emotion-only = %q, want empty", got)
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/merlex/xiaozhi-esp32-server/internal/dialog"
 	"github.com/merlex/xiaozhi-esp32-server/internal/netguard"
 )
 
@@ -96,6 +97,8 @@ type Config struct {
 	Tools         ToolsConfig         `yaml:"tools"`
 	Media         MediaConfig         `yaml:"media"`
 	Observability ObservabilityConfig `yaml:"observability"`
+	Notify        NotifyConfig        `yaml:"notify"`
+	GlyphPush     GlyphPushConfig     `yaml:"glyph_push"`
 	MQTTUDP       MQTTUDPConfig       `yaml:"mqttudp"`
 	Log           LogConfig           `yaml:"log"`
 }
@@ -104,6 +107,7 @@ type ServerConfig struct {
 	HTTPListen        string     `yaml:"http_listen"`
 	WSListen          string     `yaml:"ws_listen"`
 	PublicWSURL       string     `yaml:"public_ws_url"`
+	PublicHTTPURL     string     `yaml:"public_http_url"`
 	TimezoneOffset    int        `yaml:"timezone_offset"`
 	WSProtocolVersion int        `yaml:"ws_protocol_version"` // 1 | 2 | 3
 	Auth              AuthConfig `yaml:"auth"`
@@ -127,18 +131,47 @@ func (a AuthConfig) HasAllowedDevice(deviceID string) bool {
 }
 
 type ChatConfig struct {
-	SystemPrompt       string   `yaml:"system_prompt"`
-	CleanTTSText       bool     `yaml:"clean_tts_text"` // strip emoji/markdown/stage directions before TTS and in assistant history
-	BargeIn            string   `yaml:"barge_in"`       // asr | vad | none
-	AbortLateWindow    Duration `yaml:"abort_late_window"`
-	IdleTimeout        Duration `yaml:"idle_timeout"`
-	ASRTimeout         Duration `yaml:"asr_timeout"`
-	LLMTimeout         Duration `yaml:"llm_timeout"`
-	TTSTimeout         Duration `yaml:"tts_timeout"`
-	MaxHistoryMessages int      `yaml:"max_history_messages"`
-	MaxHistoryChars    int      `yaml:"max_history_chars"`
-	HistoryDir         string   `yaml:"history_dir"`
-	RegistryFile       string   `yaml:"registry_file"`
+	SystemPrompt       string         `yaml:"system_prompt"`
+	CleanTTSText       bool           `yaml:"clean_tts_text"` // strip emoji/markdown/stage directions before TTS and in assistant history
+	BargeIn            string         `yaml:"barge_in"`       // asr | vad | none
+	AbortLateWindow    Duration       `yaml:"abort_late_window"`
+	Emotions           EmotionsConfig `yaml:"emotions"`
+	WakeWord           WakeWordConfig `yaml:"wake_word"`
+	IdleTimeout        Duration       `yaml:"idle_timeout"`
+	ASRTimeout         Duration       `yaml:"asr_timeout"`
+	LLMTimeout         Duration       `yaml:"llm_timeout"`
+	TTSTimeout         Duration       `yaml:"tts_timeout"`
+	MaxHistoryMessages int            `yaml:"max_history_messages"`
+	MaxHistoryChars    int            `yaml:"max_history_chars"`
+	HistoryDir         string         `yaml:"history_dir"`
+	RegistryFile       string         `yaml:"registry_file"`
+}
+
+type EmotionsConfig struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+type WakeWordConfig struct {
+	Mode      string   `yaml:"mode"`       // llm | reply | ignore
+	Phrases   []string `yaml:"phrases"`    // empty = all detect messages
+	ReplyText string   `yaml:"reply_text"` // used when mode == "reply"
+	Emotion   string   `yaml:"emotion"`    // optional canonical emotion for reply/ignore
+}
+
+type NotifyConfig struct {
+	Enabled      bool     `yaml:"enabled"`
+	TTL          Duration `yaml:"ttl"`
+	MaxClips     int      `yaml:"max_clips"`
+	MaxBytes     int64    `yaml:"max_bytes"`
+	MaxClipBytes int64    `yaml:"max_clip_bytes"`
+	SampleRate   int      `yaml:"sample_rate"` // 16000 | 24000
+}
+
+type GlyphPushConfig struct {
+	Enabled        bool     `yaml:"enabled"`
+	Manifests      []string `yaml:"manifests"`
+	MaxGlyphs      int      `yaml:"max_glyphs"`
+	MaxBitmapBytes int      `yaml:"max_bitmap_bytes"`
 }
 
 type AudioConfig struct {
@@ -354,6 +387,8 @@ func Default() *Config {
 			CleanTTSText:       true,
 			BargeIn:            "asr",
 			AbortLateWindow:    Duration(500 * time.Millisecond),
+			Emotions:           EmotionsConfig{Enabled: false},
+			WakeWord:           WakeWordConfig{Mode: "llm"},
 			IdleTimeout:        Duration(120 * time.Second),
 			ASRTimeout:         Duration(30 * time.Second),
 			LLMTimeout:         Duration(60 * time.Second),
@@ -463,6 +498,19 @@ func Default() *Config {
 			FlushInterval: Duration(5 * time.Second),
 			QueueSize:     2048,
 		},
+		Notify: NotifyConfig{
+			Enabled:      true,
+			TTL:          Duration(120 * time.Second),
+			MaxClips:     16,
+			MaxBytes:     8 * 1024 * 1024,
+			MaxClipBytes: 2 * 1024 * 1024,
+			SampleRate:   16000,
+		},
+		GlyphPush: GlyphPushConfig{
+			Enabled:        false,
+			MaxGlyphs:      64,
+			MaxBitmapBytes: 65536,
+		},
 		MQTTUDP: MQTTUDPConfig{
 			MQTTListen:       "0.0.0.0:1883",
 			MQTTExternalHost: "127.0.0.1",
@@ -548,11 +596,37 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Server.WSListen) == "" {
 		return fmt.Errorf("server.ws_listen is required")
 	}
+	if pu := strings.TrimSpace(c.Server.PublicHTTPURL); pu != "" {
+		if err := validateHTTPURL(pu); err != nil {
+			return fmt.Errorf("server.public_http_url: %w", err)
+		}
+		c.Server.PublicHTTPURL = pu
+	}
 	if c.Server.Auth.Enabled && strings.TrimSpace(c.Server.Auth.Secret) == "" {
 		return fmt.Errorf("server.auth.secret is required when server.auth.enabled is true")
 	}
 	if c.Chat.BargeIn != "asr" && c.Chat.BargeIn != "vad" && c.Chat.BargeIn != "none" {
 		return fmt.Errorf("chat.barge_in must be \"asr\", \"vad\" or \"none\", got %q", c.Chat.BargeIn)
+	}
+	c.Chat.WakeWord.Mode = strings.ToLower(strings.TrimSpace(c.Chat.WakeWord.Mode))
+	if c.Chat.WakeWord.Mode == "" {
+		c.Chat.WakeWord.Mode = "llm"
+	}
+	switch c.Chat.WakeWord.Mode {
+	case "llm", "ignore":
+	case "reply":
+		if strings.TrimSpace(c.Chat.WakeWord.ReplyText) == "" {
+			return fmt.Errorf("chat.wake_word.reply_text is required when chat.wake_word.mode is \"reply\"")
+		}
+	default:
+		return fmt.Errorf("chat.wake_word.mode must be \"llm\", \"reply\" or \"ignore\", got %q", c.Chat.WakeWord.Mode)
+	}
+	if em := strings.TrimSpace(c.Chat.WakeWord.Emotion); em != "" {
+		norm, ok := dialog.NormalizeEmotion(em)
+		if !ok {
+			return fmt.Errorf("chat.wake_word.emotion %q is not a valid canonical emotion", c.Chat.WakeWord.Emotion)
+		}
+		c.Chat.WakeWord.Emotion = norm
 	}
 	if c.Server.WSProtocolVersion != 1 && c.Server.WSProtocolVersion != 2 && c.Server.WSProtocolVersion != 3 {
 		return fmt.Errorf("server.ws_protocol_version must be 1, 2 or 3, got %d", c.Server.WSProtocolVersion)
@@ -813,6 +887,39 @@ func (c *Config) Validate() error {
 		}
 		if c.Observability.QueueSize < 64 {
 			return fmt.Errorf("observability.queue_size must be >= 64")
+		}
+	}
+	if c.Notify.TTL.D() < 5*time.Second {
+		return fmt.Errorf("notify.ttl must be >= 5s")
+	}
+	if c.Notify.MaxClips < 1 {
+		return fmt.Errorf("notify.max_clips must be >= 1")
+	}
+	if c.Notify.MaxBytes < 65536 {
+		return fmt.Errorf("notify.max_bytes must be >= 65536")
+	}
+	if c.Notify.MaxClipBytes < 4096 || c.Notify.MaxClipBytes > c.Notify.MaxBytes {
+		return fmt.Errorf("notify.max_clip_bytes must be in [4096, notify.max_bytes]")
+	}
+	if c.Notify.SampleRate != 16000 && c.Notify.SampleRate != 24000 {
+		return fmt.Errorf("notify.sample_rate must be 16000 or 24000, got %d", c.Notify.SampleRate)
+	}
+	if c.GlyphPush.MaxGlyphs < 1 || c.GlyphPush.MaxGlyphs > 64 {
+		return fmt.Errorf("glyph_push.max_glyphs must be in [1, 64], got %d", c.GlyphPush.MaxGlyphs)
+	}
+	if c.GlyphPush.MaxBitmapBytes < 1 || c.GlyphPush.MaxBitmapBytes > 65536 {
+		return fmt.Errorf("glyph_push.max_bitmap_bytes must be in [1, 65536], got %d", c.GlyphPush.MaxBitmapBytes)
+	}
+	if c.GlyphPush.Enabled {
+		if len(c.GlyphPush.Manifests) == 0 {
+			return fmt.Errorf("glyph_push.manifests is required when glyph_push.enabled is true")
+		}
+		for i, m := range c.GlyphPush.Manifests {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				return fmt.Errorf("glyph_push.manifests[%d] must not be empty", i)
+			}
+			c.GlyphPush.Manifests[i] = m
 		}
 	}
 	if c.MQTTUDP.Enabled {

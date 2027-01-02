@@ -22,7 +22,7 @@ type Event struct {
 	EventID    string    `json:"event_id"`
 	TS         time.Time `json:"ts"`
 	Level      string    `json:"level"` // info | warn | error
-	Kind       string    `json:"kind"`  // session_connect | session_disconnect | turn_start | turn_finish | turn_abort | stage_error | tool_call | radio_start | radio_stop | radio_error | config_change
+	Kind       string    `json:"kind"`  // session_connect | session_disconnect | turn_start | turn_finish | turn_abort | stage_error | tool_call | radio_start | radio_stop | radio_error | config_change | device_command | wake_word
 	DeviceID   string    `json:"device_id,omitempty"`
 	SessionID  string    `json:"session_id,omitempty"`
 	TurnID     uint64    `json:"turn_id,omitempty"`

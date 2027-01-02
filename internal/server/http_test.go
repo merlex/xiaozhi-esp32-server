@@ -13,6 +13,7 @@ import (
 
 	"github.com/merlex/xiaozhi-esp32-server/internal/auth"
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
+	"github.com/merlex/xiaozhi-esp32-server/internal/notify"
 	"github.com/merlex/xiaozhi-esp32-server/internal/protocol"
 	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
 )
@@ -30,7 +31,7 @@ func newHTTPForTest(t *testing.T, mutate func(*config.Config)) *HTTP {
 		mutate(cfg)
 	}
 	prov := xruntime.NewProvider(&xruntime.Deps{Cfg: cfg, Logger: discardLogger()})
-	return NewHTTP(prov, nil, discardLogger())
+	return NewHTTP(prov, nil, nil, discardLogger())
 }
 
 func postOTA(t *testing.T, srv *httptest.Server, deviceID, clientID, model, version string) (*http.Response, *protocol.OTAResponse) {
@@ -201,5 +202,77 @@ func TestOTABadRequestsAndHealth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("admin must be 404 when disabled, got %d", resp.StatusCode)
+	}
+}
+
+func TestNotifyAudioEndpoint(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.HTTPListen = "127.0.0.1:0"
+	cfg.Server.WSListen = "127.0.0.1:9123"
+	store := notify.NewStore(func() notify.Limits {
+		return notify.Limits{TTL: 60 * time.Second, MaxClips: 4, MaxBytes: 65536}
+	})
+	tok, _, err := store.Put([]byte("OggS-fake-audio"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov := xruntime.NewProvider(&xruntime.Deps{Cfg: cfg, Logger: discardLogger()})
+	h := NewHTTP(prov, nil, store, discardLogger())
+	srv := httptest.NewServer(h.Handler())
+	defer srv.Close()
+
+	// GET valid clip -> 200 with strict headers.
+	resp, err := http.Get(srv.URL + "/xiaozhi/notify/" + tok + ".ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "OggS-fake-audio" {
+		t.Fatalf("GET notify = %d %q", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Content-Type") != "audio/ogg" ||
+		resp.Header.Get("X-Content-Type-Options") != "nosniff" ||
+		resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected headers: %+v", resp.Header)
+	}
+
+	// HEAD -> 200 empty body.
+	req, _ := http.NewRequest(http.MethodHead, srv.URL+"/xiaozhi/notify/"+tok+".ogg", nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hb, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(hb) != 0 {
+		t.Fatalf("HEAD notify = %d len=%d", resp.StatusCode, len(hb))
+	}
+
+	// POST -> 405 Method Not Allowed.
+	resp, err = http.Post(srv.URL+"/xiaozhi/notify/"+tok+".ogg", "application/octet-stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST notify = %d, want 405", resp.StatusCode)
+	}
+
+	// Invalid token / missing extension -> 404.
+	for _, p := range []string{
+		"/xiaozhi/notify/short.ogg",
+		"/xiaozhi/notify/" + strings.Repeat("A", 64) + ".ogg",
+		"/xiaozhi/notify/" + tok,
+		"/xiaozhi/notify/" + strings.Repeat("0", 64) + ".ogg",
+	} {
+		resp, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", p, resp.StatusCode)
+		}
 	}
 }

@@ -1,10 +1,17 @@
 package sessionreg
 
 import (
+	"context"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
+
+// NormalizeDeviceID canonicalizes device IDs across WS (":") and MQTT ("_") transports.
+func NormalizeDeviceID(id string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(id), ":", "_"))
+}
 
 // Info is a snapshot of an active session.
 type Info struct {
@@ -23,9 +30,16 @@ type Registry struct {
 	mu      sync.Mutex
 	m       map[string]*Info
 	closers map[string]func()
+	senders map[string]func(context.Context, any) error
 }
 
-func New() *Registry { return &Registry{m: map[string]*Info{}, closers: map[string]func(){}} }
+func New() *Registry {
+	return &Registry{
+		m:       map[string]*Info{},
+		closers: map[string]func(){},
+		senders: map[string]func(context.Context, any) error{},
+	}
+}
 
 func (r *Registry) Add(sid, deviceID, transport string) {
 	r.AddWithRevision(sid, deviceID, transport, "")
@@ -53,6 +67,55 @@ func (r *Registry) SetCloser(sid string, fn func()) {
 		r.closers[sid] = fn
 	}
 	r.mu.Unlock()
+}
+
+// SetSender registers a control JSON sender callback for an active WebSocket session.
+func (r *Registry) SetSender(sid string, fn func(context.Context, any) error) {
+	r.mu.Lock()
+	if _, ok := r.m[sid]; ok && fn != nil {
+		r.senders[sid] = fn
+	}
+	r.mu.Unlock()
+}
+
+// HasSender reports whether deviceID has at least one active session with a control sender.
+func (r *Registry) HasSender(deviceID string) bool {
+	norm := NormalizeDeviceID(deviceID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for sid, info := range r.m {
+		if NormalizeDeviceID(info.DeviceID) == norm && r.senders[sid] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// SendToDevice sends msg to all active sessions of deviceID that registered a sender.
+// It returns the number of successful deliveries and the last error encountered (if any).
+func (r *Registry) SendToDevice(ctx context.Context, deviceID string, msg any) (int, error) {
+	norm := NormalizeDeviceID(deviceID)
+	r.mu.Lock()
+	var fns []func(context.Context, any) error
+	for sid, info := range r.m {
+		if NormalizeDeviceID(info.DeviceID) != norm {
+			continue
+		}
+		if fn := r.senders[sid]; fn != nil {
+			fns = append(fns, fn)
+		}
+	}
+	r.mu.Unlock()
+	var delivered int
+	var lastErr error
+	for _, fn := range fns {
+		if err := fn(ctx, msg); err != nil {
+			lastErr = err
+			continue
+		}
+		delivered++
+	}
+	return delivered, lastErr
 }
 
 // Disconnect triggers the registered disconnect callback for sid without holding r.mu.
@@ -100,14 +163,16 @@ func (r *Registry) Remove(sid string) {
 	r.mu.Lock()
 	delete(r.m, sid)
 	delete(r.closers, sid)
+	delete(r.senders, sid)
 	r.mu.Unlock()
 }
 
 func (r *Registry) ByDevice(deviceID string) []Info {
+	norm := NormalizeDeviceID(deviceID)
 	r.mu.Lock()
 	var out []Info
 	for _, v := range r.m {
-		if v.DeviceID == deviceID {
+		if NormalizeDeviceID(v.DeviceID) == norm {
 			out = append(out, *v)
 		}
 	}

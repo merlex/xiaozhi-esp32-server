@@ -429,3 +429,83 @@ func TestDurationMarshalAndNewValidationRules(t *testing.T) {
 		})
 	}
 }
+
+func TestDeviceMessagesConfigDefaultsAndValidation(t *testing.T) {
+	cfg, err := Load(writeTemp(t, "admin:\n  enabled: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Chat.Emotions.Enabled {
+		t.Fatal("chat.emotions.enabled must default to false")
+	}
+	if cfg.Chat.WakeWord.Mode != "llm" {
+		t.Fatalf("chat.wake_word.mode=%q, want llm", cfg.Chat.WakeWord.Mode)
+	}
+	if !cfg.Notify.Enabled || cfg.Notify.TTL.D() != 120*time.Second || cfg.Notify.MaxClips != 16 ||
+		cfg.Notify.MaxBytes != 8*1024*1024 || cfg.Notify.MaxClipBytes != 2*1024*1024 || cfg.Notify.SampleRate != 16000 {
+		t.Fatalf("unexpected notify defaults: %+v", cfg.Notify)
+	}
+	if cfg.GlyphPush.Enabled || cfg.GlyphPush.MaxGlyphs != 64 || cfg.GlyphPush.MaxBitmapBytes != 65536 {
+		t.Fatalf("unexpected glyph_push defaults: %+v", cfg.GlyphPush)
+	}
+
+	okCfg, err := Load(writeTemp(t, `
+server:
+  public_http_url: "http://192.168.1.10:8003"
+chat:
+  emotions:
+    enabled: true
+  wake_word:
+    mode: "reply"
+    phrases: ["привет джарвис"]
+    reply_text: "Слушаю!"
+    emotion: " Happy "
+notify:
+  enabled: true
+  ttl: "60s"
+  max_clips: 4
+  max_bytes: 1048576
+  max_clip_bytes: 262144
+  sample_rate: 24000
+glyph_push:
+  enabled: true
+  manifests: ["data/fonts/manifest.json"]
+  max_glyphs: 32
+  max_bitmap_bytes: 24576
+`))
+	if err != nil {
+		t.Fatalf("valid device messages config rejected: %v", err)
+	}
+	if okCfg.Chat.WakeWord.Emotion != "happy" || okCfg.Notify.SampleRate != 24000 {
+		t.Fatalf("unexpected normalized config: %+v %+v", okCfg.Chat.WakeWord, okCfg.Notify)
+	}
+
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"public_http_url_userinfo", "server:\n  public_http_url: \"http://user:pass@host:8003\"\n", "public_http_url"},
+		{"public_http_url_scheme", "server:\n  public_http_url: \"ftp://host:8003\"\n", "public_http_url"},
+		{"wake_mode", "chat:\n  wake_word:\n    mode: \"custom\"\n", "chat.wake_word.mode"},
+		{"wake_reply_empty", "chat:\n  wake_word:\n    mode: \"reply\"\n", "reply_text"},
+		{"wake_emotion", "chat:\n  wake_word:\n    mode: \"ignore\"\n    emotion: \"bored\"\n", "emotion"},
+		{"notify_ttl", "notify:\n  ttl: \"1s\"\n", "notify.ttl"},
+		{"notify_clips", "notify:\n  max_clips: 0\n", "notify.max_clips"},
+		{"notify_bytes", "notify:\n  max_bytes: 1024\n", "notify.max_bytes"},
+		{"notify_clip_gt_total", "notify:\n  max_bytes: 65536\n  max_clip_bytes: 131072\n", "notify.max_clip_bytes"},
+		{"notify_sr", "notify:\n  sample_rate: 8000\n", "notify.sample_rate"},
+		{"glyph_max_glyphs", "glyph_push:\n  max_glyphs: 65\n", "glyph_push.max_glyphs"},
+		{"glyph_max_bitmap", "glyph_push:\n  max_bitmap_bytes: 70000\n", "glyph_push.max_bitmap_bytes"},
+		{"glyph_no_manifests", "glyph_push:\n  enabled: true\n", "glyph_push.manifests is required"},
+		{"glyph_empty_manifest", "glyph_push:\n  enabled: true\n  manifests: [\"  \"]\n", "glyph_push.manifests[0]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeTemp(t, tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

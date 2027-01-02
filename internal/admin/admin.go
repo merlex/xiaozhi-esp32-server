@@ -59,6 +59,7 @@ type Backend interface {
 	Status() map[string]any
 	Devices() any
 	DeviceDetail(deviceID string) (any, bool)
+	SendDeviceCommand(ctx context.Context, deviceID, action, reqHost string, body []byte) (any, int)
 	Sessions() any
 	DisconnectSession(sid string) bool
 	DisconnectAllSessions() int
@@ -206,12 +207,39 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasPrefix(r.URL.Path, "/admin/api/devices/") {
+		rest := strings.TrimPrefix(r.URL.Path, "/admin/api/devices/")
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			rawID := rest[:slash]
+			action := rest[slash+1:]
+			switch action {
+			case "notify", "alert", "system", "custom", "emotion":
+			default:
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+				return
+			}
+			if r.Method != http.MethodPost {
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+				return
+			}
+			id, err := url.PathUnescape(rawID)
+			if err != nil || strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid device id"})
+				return
+			}
+			body, code, err := readLimitedBody(w, r, maxTestBodyBytes)
+			if err != nil {
+				writeJSON(w, code, map[string]any{"error": err.Error()})
+				return
+			}
+			out, status := h.backend.SendDeviceCommand(r.Context(), id, action, r.Host, body)
+			writeJSON(w, status, out)
+			return
+		}
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 			return
 		}
-		rawID := strings.TrimPrefix(r.URL.Path, "/admin/api/devices/")
-		id, err := url.PathUnescape(rawID)
+		id, err := url.PathUnescape(rest)
 		if err != nil || strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid device id"})
 			return

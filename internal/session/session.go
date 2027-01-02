@@ -18,6 +18,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
 	"github.com/merlex/xiaozhi-esp32-server/internal/device"
 	"github.com/merlex/xiaozhi-esp32-server/internal/dialog"
+	"github.com/merlex/xiaozhi-esp32-server/internal/glyphs"
 	"github.com/merlex/xiaozhi-esp32-server/internal/llm"
 	"github.com/merlex/xiaozhi-esp32-server/internal/mcp"
 	"github.com/merlex/xiaozhi-esp32-server/internal/media"
@@ -66,6 +67,7 @@ type Options struct {
 	LLM            llm.Chatter
 	TTS            tts.Synthesizer
 	Tools          *tools.Registry
+	Glyphs         *glyphs.Provider
 	Media          *media.Controller
 	MediaStreamFn  func(ctx context.Context, req media.PlaybackRequest, sampleRate, frameSamples int, onFrame func([]int16) bool) error
 	History        *dialog.Store
@@ -142,7 +144,8 @@ type Session struct {
 	connCtx    context.Context
 	connCancel context.CancelFunc
 
-	currentTurnID atomic.Uint64
+	currentTurnID   atomic.Uint64
+	helloDoneAtomic atomic.Bool
 
 	phaseMu     sync.Mutex
 	phaseTurnID uint64
@@ -162,6 +165,9 @@ type Session struct {
 	confirmPending    *pendingConfirm
 	turnCancel        context.CancelFunc
 	helloDone         bool
+	glyphPushEnabled  bool
+	textFont          *protocol.TextFont
+	lastEmotion       string
 	wireFormat        string
 	outSampleRate     int
 	outFrameDurMS     int
@@ -476,6 +482,48 @@ func (s *Session) setupServerAEC(feats protocol.Features, wsVersion int) {
 	s.serverAECActive = true
 }
 
+// SendControlJSON safely sends an out-of-band server->device control message
+// (notify, llm, alert, system, custom) using the caller context without reading connCtx.
+func (s *Session) SendControlJSON(ctx context.Context, v any) error {
+	if !s.helloDoneAtomic.Load() {
+		return errors.New("session hello not complete")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
+	return s.opts.Output.SendJSON(ctx, v)
+}
+
+func (s *Session) glyphPayload(text string) *protocol.GlyphPush {
+	if !s.glyphPushEnabled || s.opts.Glyphs == nil || s.textFont == nil || text == "" {
+		return nil
+	}
+	return s.opts.Glyphs.BuildPayload(s.textFont, text)
+}
+
+func (s *Session) matchesWakePhrase(text string) bool {
+	phrases := s.cfg.Chat.WakeWord.Phrases
+	if len(phrases) == 0 {
+		return true
+	}
+	norm := normalizeMediaGuardText(text)
+	if norm == "" {
+		return false
+	}
+	for _, p := range phrases {
+		np := normalizeMediaGuardText(p)
+		if np != "" && norm == np {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) handleJSON(data []byte) {
 	if len(data) > protocol.MaxJSONBytes {
 		s.logger.Debug("json message too large", "session_id", s.opts.SessionID, "size", len(data))
@@ -504,7 +552,12 @@ func (s *Session) handleJSON(data []byte) {
 			s.handleListen(&m)
 		}
 	case "abort":
-		s.handleAbort()
+		var m protocol.AbortMessage
+		if err := json.Unmarshal(data, &m); err != nil {
+			s.handleAbort("")
+		} else {
+			s.handleAbort(m.Reason)
+		}
 	case "ping":
 		_ = s.sendJSON(protocol.PongMessage{Type: "pong", Timestamp: time.Now().Format("2006-01-02 15:04:05")})
 	case "goodbye":
@@ -595,6 +648,13 @@ func (s *Session) handleHello(data []byte) {
 	} else {
 		feats = protocol.ParseWSFeatures(h.Features)
 	}
+	s.glyphPushEnabled = feats.HasGlyphPush && feats.GlyphPush
+	textFont, textFontOK := protocol.ParseTextFont(h.TextFont)
+	if textFontOK {
+		s.textFont = textFont
+	} else {
+		s.textFont = nil
+	}
 	s.setupServerAEC(feats, version)
 	s.logger.Info("hello negotiated",
 		"session_id", s.opts.SessionID,
@@ -637,6 +697,7 @@ func (s *Session) handleHello(data []byte) {
 	if err := s.sendJSON(reply); err != nil {
 		s.logger.Warn("send hello failed", "session_id", s.opts.SessionID, "err", err)
 	}
+	s.helloDoneAtomic.Store(true)
 	s.setState("listening")
 	s.touch()
 
@@ -668,6 +729,21 @@ func (s *Session) handleHello(data []byte) {
 		if feats.HasUDPProbe {
 			probeFlag := feats.UDPProbe
 			patch.UDPProbe = &probeFlag
+		}
+		if feats.HasGlyphPush {
+			gpFlag := feats.GlyphPush
+			patch.GlyphPush = &gpFlag
+			if !feats.GlyphPush {
+				patch.ClearTextFont = true
+			}
+		}
+		if textFontOK && (!feats.HasGlyphPush || feats.GlyphPush) {
+			patch.TextFont = &device.TextFontMeta{
+				Bundle:  textFont.Bundle,
+				Charset: textFont.Charset,
+				Size:    textFont.Size,
+				BPP:     textFont.BPP,
+			}
 		}
 		s.opts.Devices.ObserveHelloPatch(s.opts.DeviceID, patch)
 	}
@@ -716,7 +792,27 @@ func (s *Session) handleListen(m *protocol.ListenMessage) {
 	case "detect":
 		s.resetAudioState()
 		s.asrEpoch++
-		if text := strings.TrimSpace(m.Text); text != "" {
+		text := strings.TrimSpace(m.Text)
+		mode := s.cfg.Chat.WakeWord.Mode
+		if mode == "" {
+			mode = "llm"
+		}
+		if mode != "llm" && s.matchesWakePhrase(text) {
+			if s.opts.Obs != nil {
+				s.opts.Obs.RecordWakeWord(s.opts.DeviceID, s.opts.SessionID, mode, "ok")
+			}
+			switch mode {
+			case "ignore":
+				if em, ok := dialog.NormalizeEmotion(s.cfg.Chat.WakeWord.Emotion); ok {
+					_ = s.sendJSON(protocol.LLMMessage{Type: "llm", Emotion: em, Text: dialog.EmotionEmoji(em), SessionID: s.opts.SessionID})
+				}
+				return
+			case "reply":
+				s.startWakeReply(s.cfg.Chat.WakeWord.ReplyText, s.cfg.Chat.WakeWord.Emotion)
+				return
+			}
+		}
+		if text != "" {
 			s.handleUserText(text)
 		}
 	}
@@ -1013,6 +1109,13 @@ func (s *Session) buildLLMMessages() []llm.Message {
 			sp = strings.TrimSpace(toolPromptSuffix)
 		}
 	}
+	if s.cfg.Chat.Emotions.Enabled {
+		if sp != "" {
+			sp += " " + dialog.EmotionSystemInstruction
+		} else {
+			sp = dialog.EmotionSystemInstruction
+		}
+	}
 	if sp != "" {
 		msgs = append(msgs, llm.Message{Role: "system", Content: sp})
 	}
@@ -1064,7 +1167,22 @@ func (s *Session) startTurn(text string, fromBargeIn bool) {
 		s.opts.Metrics.Turns.Add(1)
 	}
 	s.setState("thinking")
-	_ = s.sendJSON(protocol.STTMessage{Type: "stt", Text: text, SessionID: s.opts.SessionID})
+	s.lastEmotion = ""
+	_ = s.sendJSON(protocol.STTMessage{
+		Type:      "stt",
+		Text:      text,
+		SessionID: s.opts.SessionID,
+		GlyphPush: s.glyphPayload(text),
+	})
+	if s.cfg.Chat.Emotions.Enabled {
+		s.lastEmotion = "thinking"
+		_ = s.sendJSON(protocol.LLMMessage{
+			Type:      "llm",
+			Emotion:   "thinking",
+			Text:      dialog.EmotionEmoji("thinking"),
+			SessionID: s.opts.SessionID,
+		})
+	}
 	// The xiaozhi-esp32 firmware only accepts TTS audio frames while it is in the
 	// speaking state, which is entered on {"type":"tts","state":"start"}.
 	// Upstream sends it right after the stt message.
@@ -1072,11 +1190,249 @@ func (s *Session) startTurn(text string, fromBargeIn bool) {
 
 	msgs := s.buildLLMMessages()
 	format := s.wireFormat
+	initialEmotion := s.lastEmotion
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runTurn(turnCtx, turnID, turnID, tok, msgs, format, nil, false)
+		s.runTurn(turnCtx, turnID, turnID, tok, msgs, format, nil, false, initialEmotion)
 	}()
+}
+
+func (s *Session) startWakeReply(replyText, emotion string) {
+	if s.currentTurnID.Load() != 0 {
+		if (s.cfg.Chat.BargeIn == "asr" || s.cfg.Chat.BargeIn == "vad") && s.listenMode != "manual" {
+			s.confirmPending = nil
+			s.recordAbortOnce("aborted", "wake_word")
+			s.abortCurrent()
+		} else {
+			s.logger.Debug("wake reply ignored during active turn", "session_id", s.opts.SessionID, "mode", s.listenMode, "barge_in", s.cfg.Chat.BargeIn)
+			return
+		}
+	} else if p := s.confirmPending; p != nil {
+		s.confirmPending = nil
+		s.recordPendingOutcome(p, "aborted", "wake_word")
+	}
+
+	s.nextTurnID++
+	turnID := s.nextTurnID
+	s.currentTurnID.Store(turnID)
+	s.turnLogicalID = turnID
+	s.turnStart = time.Now()
+	s.turnFirstAudio = false
+	s.turnReported = false
+	s.lateAbortUntil = time.Time{}
+	if s.opts.Obs != nil {
+		s.opts.Obs.RecordTurnStart(s.opts.DeviceID, s.opts.SessionID, turnID)
+	}
+	s.setTurnPhase(turnID, phaseThinking)
+	turnCtx, cancel := context.WithCancel(s.connCtx)
+	s.turnCancel = cancel
+	s.currentTurnCtx = turnCtx
+	tok := s.media.StartTurn(turnID)
+	s.currentMediaToken = tok
+
+	if s.opts.Metrics != nil {
+		s.opts.Metrics.Turns.Add(1)
+	}
+	s.setState("thinking")
+	_ = s.sendJSON(protocol.TTSMessage{Type: "tts", State: "start", SessionID: s.opts.SessionID})
+	if em, ok := dialog.NormalizeEmotion(emotion); ok {
+		s.lastEmotion = em
+		_ = s.sendJSON(protocol.LLMMessage{
+			Type:      "llm",
+			Emotion:   em,
+			Text:      dialog.EmotionEmoji(em),
+			SessionID: s.opts.SessionID,
+		})
+	}
+	format := s.wireFormat
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runWakeReply(turnCtx, turnID, tok, replyText, format)
+	}()
+}
+
+func (s *Session) runWakeReply(ctx context.Context, turnID uint64, tok media.TurnToken, replyText, format string) {
+	terminalSent := false
+	ttsErrorCode := ""
+	defer func() {
+		if !terminalSent {
+			s.media.Cancel(tok)
+		}
+	}()
+
+	outSampleRate := s.outSampleRate
+	if !protocol.ValidSampleRate(outSampleRate) {
+		outSampleRate = protocol.SampleRate
+	}
+	outFrameDurMS := s.outFrameDurMS
+	if !protocol.ValidFrameDuration(outFrameDurMS) {
+		outFrameDurMS = protocol.FrameDurationMS
+	}
+	outFrameSamples := outSampleRate * outFrameDurMS / 1000
+	frameDur := time.Duration(outFrameDurMS) * time.Millisecond
+
+	var encoder audio.Encoder
+	if format == "opus" {
+		enc, err := audio.NewOpusEncoderWithConfig(audio.EncoderConfig{
+			SampleRate:    outSampleRate,
+			FrameDuration: outFrameDurMS,
+			Bitrate:       s.outOpusBitrate,
+		})
+		if err != nil {
+			s.logger.Error("init opus encoder", "err", err)
+			terminalSent = true
+			select {
+			case s.events <- event{kind: evTurnFinished, turnID: turnID, mediaToken: tok, skipHistory: true, ttsErrorCode: "tts_error"}:
+			case <-s.connCtx.Done():
+			}
+			return
+		}
+		encoder = enc
+	}
+
+	var refDec *audio.Decimator24to16
+	if s.serverAECActive && outSampleRate == 24000 {
+		refDec = audio.NewDecimator24to16()
+	}
+	makeRef := func(frame []int16) []int16 {
+		if !s.serverAECActive {
+			return nil
+		}
+		if outSampleRate == 16000 {
+			cp := make([]int16, len(frame))
+			copy(cp, frame)
+			return cp
+		}
+		if refDec != nil {
+			return refDec.Process(frame)
+		}
+		return audio.Resample16k(frame, outSampleRate)
+	}
+
+	var audioWG sync.WaitGroup
+	audioStarted := false
+	ttsTimeout := s.cfg.Chat.TTSTimeout.D()
+	if ttsTimeout <= 0 {
+		ttsTimeout = 30 * time.Second
+	}
+	enqueueFrame := func(data []byte, refPCM16k []int16) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if s.dropOversizedUDPOpus(format, data, turnID) {
+			return true
+		}
+		audioWG.Add(1)
+		f := audioFrame{turnID: turnID, data: data, frameDur: frameDur, refPCM16k: refPCM16k, done: audioWG.Done}
+		select {
+		case s.outQueue <- f:
+			return true
+		case <-ctx.Done():
+			audioWG.Done()
+			return false
+		}
+	}
+
+	splitter := dialog.NewSplitter()
+	sents := splitter.Feed(replyText)
+	if rem := splitter.Flush(); rem != "" {
+		sents = append(sents, rem)
+	}
+	for _, sent := range sents {
+		if ctx.Err() != nil {
+			return
+		}
+		speakText := dialog.StripEmotionTags(strings.TrimSpace(sent))
+		if s.cfg.Chat.CleanTTSText {
+			speakText = dialog.CleanForTTS(speakText)
+		}
+		if speakText == "" {
+			continue
+		}
+		tctx, cancel := context.WithTimeout(ctx, ttsTimeout)
+		start := time.Now()
+		res, err := s.opts.TTS.Synthesize(tctx, speakText)
+		dur := time.Since(start)
+		cancel()
+		if s.opts.Metrics != nil {
+			s.opts.Metrics.Observe("tts", dur)
+		}
+		if s.opts.Obs != nil {
+			s.opts.Obs.RecordLatency(s.opts.DeviceID, "tts", dur)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			ttsErrorCode = "tts_error"
+			if errors.Is(err, context.DeadlineExceeded) {
+				ttsErrorCode = "tts_timeout"
+			}
+			continue
+		}
+		if len(res.PCM) == 0 {
+			continue
+		}
+		pcm := res.PCM
+		if res.SampleRate != outSampleRate {
+			pcm = audio.Resample(pcm, res.SampleRate, outSampleRate)
+		}
+		if len(pcm) == 0 {
+			continue
+		}
+		if rem := len(pcm) % outFrameSamples; rem != 0 {
+			padded := make([]int16, len(pcm)+(outFrameSamples-rem))
+			copy(padded, pcm)
+			pcm = padded
+		}
+		if !audioStarted {
+			select {
+			case s.events <- event{kind: evAudioStarted, turnID: turnID}:
+			case <-ctx.Done():
+				return
+			}
+			audioStarted = true
+		}
+		_ = s.sendJSON(protocol.TTSMessage{
+			Type:      "tts",
+			State:     "sentence_start",
+			SessionID: s.opts.SessionID,
+			Text:      speakText,
+			GlyphPush: s.glyphPayload(speakText),
+		})
+		for i := 0; i+outFrameSamples <= len(pcm); i += outFrameSamples {
+			if ctx.Err() != nil {
+				return
+			}
+			frame := pcm[i : i+outFrameSamples]
+			var wire []byte
+			if format == "opus" {
+				b, err := encoder.Encode(frame)
+				if err != nil {
+					continue
+				}
+				wire = b
+			} else {
+				wire = audio.Int16ToBytes(frame)
+			}
+			if !enqueueFrame(wire, makeRef(frame)) {
+				return
+			}
+		}
+	}
+	if ctx.Err() == nil {
+		audioWG.Wait()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	terminalSent = true
+	select {
+	case s.events <- event{kind: evTurnFinished, turnID: turnID, mediaToken: tok, skipHistory: true, ttsErrorCode: ttsErrorCode}:
+	case <-s.connCtx.Done():
+	}
 }
 
 func (s *Session) startConfirmResume(p *pendingConfirm, accepted bool) {
@@ -1114,16 +1470,26 @@ func (s *Session) startConfirmResume(p *pendingConfirm, accepted bool) {
 	// Protocol requirement (docs/PROTOCOL.md:77-84): after handleConfirmPending sent tts stop,
 	// the firmware ignores binary audio until a fresh tts start arrives.
 	_ = s.sendJSON(protocol.TTSMessage{Type: "tts", State: "start", SessionID: s.opts.SessionID})
+	if s.cfg.Chat.Emotions.Enabled {
+		s.lastEmotion = "thinking"
+		_ = s.sendJSON(protocol.LLMMessage{
+			Type:      "llm",
+			Emotion:   "thinking",
+			Text:      dialog.EmotionEmoji("thinking"),
+			SessionID: s.opts.SessionID,
+		})
+	}
 
 	msgs := append([]llm.Message(nil), p.msgs...)
 	format := p.format
 	if format == "" {
 		format = s.wireFormat
 	}
+	initialEmotion := s.lastEmotion
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runTurn(turnCtx, turnID, logicalTurnID, tok, msgs, format, p, accepted)
+		s.runTurn(turnCtx, turnID, logicalTurnID, tok, msgs, format, p, accepted, initialEmotion)
 	}()
 }
 
@@ -1146,7 +1512,7 @@ func (s *Session) llmBudgetDefault() time.Duration {
 }
 
 // runTurn executes the LLM (with optional tool loop / confirm pause) -> TTS -> optional radio stream pipeline.
-func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint64, tok media.TurnToken, msgs []llm.Message, format string, resume *pendingConfirm, resumeAccepted bool) {
+func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint64, tok media.TurnToken, msgs []llm.Message, format string, resume *pendingConfirm, resumeAccepted bool, initialEmotion string) {
 	terminalSent := false
 	ttsErrorCode := ""
 	if resume != nil {
@@ -1235,6 +1601,7 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint
 		}
 	}
 
+	curEmotion := initialEmotion
 	speakSentence := func(sentence string) bool {
 		if ctx.Err() != nil {
 			return false
@@ -1243,9 +1610,19 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint
 		if sentence == "" {
 			return true
 		}
-		speakText := sentence
+		em, foundEm, noTag := dialog.ExtractEmotion(sentence)
+		if s.cfg.Chat.Emotions.Enabled && foundEm && em != "" && em != curEmotion {
+			curEmotion = em
+			_ = s.sendJSON(protocol.LLMMessage{
+				Type:      "llm",
+				Emotion:   em,
+				Text:      dialog.EmotionEmoji(em),
+				SessionID: s.opts.SessionID,
+			})
+		}
+		speakText := noTag
 		if s.cfg.Chat.CleanTTSText {
-			speakText = dialog.CleanForTTS(sentence)
+			speakText = dialog.CleanForTTS(noTag)
 		}
 		if speakText == "" {
 			s.logger.Debug("skipping non-speakable sentence", "session_id", s.opts.SessionID, "turn", turnID)
@@ -1307,7 +1684,13 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint
 			}
 			audioStarted = true
 		}
-		_ = s.sendJSON(protocol.TTSMessage{Type: "tts", State: "sentence_start", SessionID: s.opts.SessionID, Text: speakText})
+		_ = s.sendJSON(protocol.TTSMessage{
+			Type:      "tts",
+			State:     "sentence_start",
+			SessionID: s.opts.SessionID,
+			Text:      speakText,
+			GlyphPush: s.glyphPayload(speakText),
+		})
 		for i := 0; i+outFrameSamples <= len(pcm); i += outFrameSamples {
 			if ctx.Err() != nil {
 				return false
@@ -1942,9 +2325,9 @@ func (s *Session) handleAssistantReply(turnID uint64, text string) {
 	if turnID != s.currentTurnID.Load() || turnID == 0 {
 		return
 	}
-	reply := text
+	reply := dialog.StripEmotionTags(text)
 	if s.cfg.Chat.CleanTTSText {
-		reply = dialog.CleanForTTS(text)
+		reply = dialog.CleanForTTS(reply)
 	}
 	if reply == "" {
 		return
@@ -2078,9 +2461,9 @@ func (s *Session) handleTurnFinished(turnID uint64, tok media.TurnToken, text st
 	if !skipHistory {
 		// Keep the dialogue history speakable too: emoji/markdown would otherwise
 		// bias the LLM toward the same style in later turns.
-		reply := text
+		reply := dialog.StripEmotionTags(text)
 		if s.cfg.Chat.CleanTTSText {
-			reply = dialog.CleanForTTS(text)
+			reply = dialog.CleanForTTS(reply)
 		}
 		if reply != "" {
 			msg := dialog.Message{Role: "assistant", Content: reply, TS: time.Now().UnixMilli()}
@@ -2109,19 +2492,38 @@ func (s *Session) handleTurnFinished(turnID uint64, tok media.TurnToken, text st
 
 // handleAbort implements the Q15=B hybrid late-abort contract:
 //   - when idle (cur == 0): clear any pending confirm/playback without sending tts stop;
+//   - when reason == "wake_word_detected": bypass lateAbortUntil, reset audio/VAD, and cancel immediately;
 //   - when active (cur != 0): ignore a late abort only within chat.abort_late_window
 //     after barge-in while lastPlayingTurnID != cur and the turn is still in phaseThinking;
 //   - otherwise cancel immediately (outside the window, or in phaseTool/phaseConfirm/phaseRadio).
-func (s *Session) handleAbort() {
+func (s *Session) handleAbort(reason string) {
+	obsReason := "abort"
+	wakeDetected := reason == "wake_word_detected"
+	if wakeDetected {
+		obsReason = "wake_word_detected"
+	}
 	cur := s.currentTurnID.Load()
 	if cur == 0 {
 		if p := s.confirmPending; p != nil {
-			s.logger.Debug("abort cleared confirm pending in idle", "session_id", s.opts.SessionID)
+			s.logger.Debug("abort cleared confirm pending in idle", "session_id", s.opts.SessionID, "reason", obsReason)
 			s.confirmPending = nil
-			s.recordPendingOutcome(p, "aborted", "abort")
+			s.recordPendingOutcome(p, "aborted", obsReason)
 		} else {
-			s.logger.Debug("abort in idle ignored", "session_id", s.opts.SessionID)
+			s.logger.Debug("abort in idle ignored", "session_id", s.opts.SessionID, "reason", obsReason)
 		}
+		if wakeDetected {
+			s.resetAudioState()
+			s.asrEpoch++
+		}
+		return
+	}
+	if wakeDetected {
+		s.logger.Info("wake word abort current turn", "session_id", s.opts.SessionID, "turn", cur)
+		s.resetAudioState()
+		s.asrEpoch++
+		s.confirmPending = nil
+		s.recordAbortOnce("aborted", "wake_word_detected")
+		s.abortCurrent()
 		return
 	}
 	if !s.lateAbortUntil.IsZero() && time.Now().Before(s.lateAbortUntil) &&

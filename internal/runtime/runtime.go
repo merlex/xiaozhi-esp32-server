@@ -11,6 +11,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
 	"github.com/merlex/xiaozhi-esp32-server/internal/device"
 	"github.com/merlex/xiaozhi-esp32-server/internal/dialog"
+	"github.com/merlex/xiaozhi-esp32-server/internal/glyphs"
 	"github.com/merlex/xiaozhi-esp32-server/internal/llm"
 	"github.com/merlex/xiaozhi-esp32-server/internal/mcp"
 	"github.com/merlex/xiaozhi-esp32-server/internal/metrics"
@@ -29,6 +30,7 @@ type Deps struct {
 	TTS      tts.Synthesizer
 	MCP      *mcp.Manager
 	Tools    *tools.Registry
+	Glyphs   *glyphs.Provider
 	History  *dialog.Store
 	Devices  *device.Registry
 	Sessions *sessionreg.Registry
@@ -168,9 +170,13 @@ func Prepare(cfg *config.Config, logger *slog.Logger, history *dialog.Store, dev
 			obs.RecordToolCall(call.DeviceID, call.SessionID, call.TurnID, toolName, dur, isErr)
 		})
 	}
+	var gp *glyphs.Provider
+	if cfg.GlyphPush.Enabled && len(cfg.GlyphPush.Manifests) > 0 {
+		gp = glyphs.NewProvider(cfg.GlyphPush.Manifests, cfg.GlyphPush.MaxGlyphs, cfg.GlyphPush.MaxBitmapBytes, logger)
+	}
 	return &Deps{
 		Cfg: cfg, Revision: bo.revision, ASR: a, LLM: l, TTS: t,
-		MCP: mcpMgr, Tools: reg,
+		MCP: mcpMgr, Tools: reg, Glyphs: gp,
 		History: history, Devices: devices, Sessions: sessions, Metrics: m, Obs: bo.obs, Logger: logger,
 	}, nil
 }

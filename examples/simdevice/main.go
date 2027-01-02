@@ -37,9 +37,12 @@ func main() {
 	repeats := flag.Int("repeats", 1, "number of turns")
 	mcpEnabled := flag.Bool("mcp", false, "advertise features.mcp and answer mock device MCP requests")
 	abortAfter := flag.Duration("abort-after", 0, "if > 0, send abort after this duration during streaming")
+	abortReason := flag.String("abort-reason", "", "optional abort.reason (e.g. wake_word_detected)")
 	wsVersion := flag.Int("ws-version", 0, "WebSocket binary protocol version (0 = from OTA websocket.version, else 1 | 2 | 3)")
 	listenMode := flag.String("listen-mode", "auto", "listen mode: auto | manual | realtime")
 	aecEnabled := flag.Bool("aec", false, "advertise features.aec in hello")
+	glyphPush := flag.Bool("glyph-push", false, "advertise features.glyph_push in hello")
+	textFontBundle := flag.String("text-font-bundle", "", "optional hello.text_font.bundle (e.g. noto-v1)")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
@@ -78,14 +81,14 @@ func main() {
 			if ota.Websocket == nil {
 				fatal("OTA response has no websocket block")
 			}
-			if err := runWS(ctx, ota.Websocket.URL, *deviceID, *clientID, ota.Websocket.Token, *text, pcm, *mcpEnabled, *abortAfter, wsVer, *listenMode, *aecEnabled); err != nil {
+			if err := runWS(ctx, ota.Websocket.URL, *deviceID, *clientID, ota.Websocket.Token, *text, pcm, *mcpEnabled, *abortAfter, *abortReason, wsVer, *listenMode, *aecEnabled, *glyphPush, *textFontBundle); err != nil {
 				fatal("ws turn %d: %v", i+1, err)
 			}
 		case "mqtt":
 			if ota.MQTT == nil {
 				fatal("OTA response has no mqtt block")
 			}
-			if err := runMQTT(ctx, ota.MQTT, *text, pcm, *mcpEnabled, *abortAfter, *listenMode, *aecEnabled); err != nil {
+			if err := runMQTT(ctx, ota.MQTT, *text, pcm, *mcpEnabled, *abortAfter, *abortReason, *listenMode, *aecEnabled, *glyphPush, *textFontBundle); err != nil {
 				fatal("mqtt turn %d: %v", i+1, err)
 			}
 		default:
@@ -251,7 +254,35 @@ func handleMockDeviceMCP(sessionID string, payload json.RawMessage) *protocol.MC
 	return &protocol.MCPMessage{Type: "mcp", SessionID: sessionID, Payload: raw}
 }
 
-func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm []int16, mcpEnabled bool, abortAfter time.Duration, wsVersion int, listenMode string, aecEnabled bool) error {
+func buildHello(version int, transport string, mcpEnabled, aecEnabled, glyphPush bool, textFontBundle string) []byte {
+	feats := map[string]any{"aec": aecEnabled, "mcp": mcpEnabled}
+	if glyphPush {
+		feats["glyph_push"] = true
+	}
+	obj := map[string]any{
+		"type":         "hello",
+		"version":      version,
+		"transport":    transport,
+		"audio_params": map[string]any{"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60},
+		"features":     feats,
+	}
+	if textFontBundle != "" {
+		obj["text_font"] = map[string]any{"bundle": textFontBundle, "charset": "common", "size": 20, "bpp": 4}
+	}
+	b, _ := json.Marshal(obj)
+	return b
+}
+
+func buildAbort(reason string) []byte {
+	obj := map[string]any{"type": "abort"}
+	if reason != "" {
+		obj["reason"] = reason
+	}
+	b, _ := json.Marshal(obj)
+	return b
+}
+
+func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm []int16, mcpEnabled bool, abortAfter time.Duration, abortReason string, wsVersion int, listenMode string, aecEnabled, glyphPush bool, textFontBundle string) error {
 	h := http.Header{}
 	h.Set("device-id", deviceID)
 	h.Set("client-id", clientID)
@@ -268,11 +299,7 @@ func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm
 	defer conn.Close(websocket.StatusNormalClosure, "")
 	conn.SetReadLimit(256 * 1024)
 
-	hello, _ := json.Marshal(map[string]any{
-		"type": "hello", "version": wsVersion, "transport": "websocket",
-		"audio_params": map[string]any{"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60},
-		"features":     map[string]any{"aec": aecEnabled, "mcp": mcpEnabled},
-	})
+	hello := buildHello(wsVersion, "websocket", mcpEnabled, aecEnabled, glyphPush, textFontBundle)
 	if err := conn.Write(ctx, websocket.MessageText, hello); err != nil {
 		return err
 	}
@@ -307,7 +334,7 @@ func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm
 			defer t.Stop()
 			select {
 			case <-t.C:
-				_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"abort"}`))
+				_ = conn.Write(ctx, websocket.MessageText, buildAbort(abortReason))
 			case <-ctx.Done():
 			}
 		}()
@@ -388,20 +415,30 @@ func runWS(ctx context.Context, url, deviceID, clientID, token, text string, pcm
 			}
 		case "stt":
 			stt, _ = m["text"].(string)
-			fmt.Printf("ws stt: %s\n", stt)
+			fmt.Printf("ws stt: %s glyph_push=%v\n", stt, m["glyph_push"] != nil)
 		case "tts":
-			fmt.Printf("ws tts: state=%v text=%v\n", m["state"], m["text"])
+			fmt.Printf("ws tts: state=%v text=%v glyph_push=%v\n", m["state"], m["text"], m["glyph_push"] != nil)
 			if m["state"] == "stop" {
 				fmt.Printf("ws turn complete: audio_frames=%d\n", audioFrames)
 				return nil
 			}
+		case "llm":
+			fmt.Printf("ws llm: emotion=%v text=%v\n", m["emotion"], m["text"])
+		case "notify":
+			fmt.Printf("ws notify: audio_url=%v subtitles=%v\n", m["audio_url"], m["subtitles"])
+		case "alert":
+			fmt.Printf("ws alert: status=%v message=%v emotion=%v\n", m["status"], m["message"], m["emotion"])
+		case "system":
+			fmt.Printf("ws system: command=%v\n", m["command"])
+		case "custom":
+			fmt.Printf("ws custom: payload=%v\n", m["payload"])
 		case "error":
 			return fmt.Errorf("server error: %v", m["message"])
 		}
 	}
 }
 
-func runMQTT(ctx context.Context, m *protocol.OTAMQTT, text string, pcm []int16, mcpEnabled bool, abortAfter time.Duration, listenMode string, aecEnabled bool) error {
+func runMQTT(ctx context.Context, m *protocol.OTAMQTT, text string, pcm []int16, mcpEnabled bool, abortAfter time.Duration, abortReason string, listenMode string, aecEnabled, glyphPush bool, textFontBundle string) error {
 	c, err := mqttclient.Dial(m.Endpoint, mqttclient.Options{ClientID: m.ClientID, Username: m.Username, Password: m.Password})
 	if err != nil {
 		return fmt.Errorf("mqtt dial: %w", err)
@@ -410,11 +447,7 @@ func runMQTT(ctx context.Context, m *protocol.OTAMQTT, text string, pcm []int16,
 	if _, err := c.Subscribe(m.SubscribeTopic, 1); err != nil {
 		return fmt.Errorf("subscribe: %w", err)
 	}
-	hello, _ := json.Marshal(map[string]any{
-		"type": "hello", "version": 3, "transport": "udp",
-		"audio_params": map[string]any{"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60},
-		"features":     map[string]any{"mcp": mcpEnabled, "aec": aecEnabled},
-	})
+	hello := buildHello(3, "udp", mcpEnabled, aecEnabled, glyphPush, textFontBundle)
 	if err := c.Publish(m.PublishTopic, hello, 1); err != nil {
 		return err
 	}
@@ -484,7 +517,7 @@ func runMQTT(ctx context.Context, m *protocol.OTAMQTT, text string, pcm []int16,
 			defer t.Stop()
 			select {
 			case <-t.C:
-				_ = c.Publish(m.PublishTopic, []byte(`{"type":"abort"}`), 1)
+				_ = c.Publish(m.PublishTopic, buildAbort(abortReason), 1)
 			case <-ctx.Done():
 			}
 		}()
@@ -562,9 +595,9 @@ func runMQTT(ctx context.Context, m *protocol.OTAMQTT, text string, pcm []int16,
 					}
 				}
 			case "stt":
-				fmt.Printf("mqtt stt: %v\n", obj["text"])
+				fmt.Printf("mqtt stt: %v glyph_push=%v\n", obj["text"], obj["glyph_push"] != nil)
 			case "tts":
-				fmt.Printf("mqtt tts: state=%v text=%v\n", obj["state"], obj["text"])
+				fmt.Printf("mqtt tts: state=%v text=%v glyph_push=%v\n", obj["state"], obj["text"], obj["glyph_push"] != nil)
 				if obj["state"] == "stop" {
 					time.Sleep(100 * time.Millisecond)
 					_ = udpConn.Close()
@@ -572,6 +605,16 @@ func runMQTT(ctx context.Context, m *protocol.OTAMQTT, text string, pcm []int16,
 					fmt.Printf("mqtt turn complete: udp_audio_datagrams=%d\n", audioCount)
 					return nil
 				}
+			case "llm":
+				fmt.Printf("mqtt llm: emotion=%v text=%v\n", obj["emotion"], obj["text"])
+			case "notify":
+				fmt.Printf("mqtt notify: audio_url=%v subtitles=%v\n", obj["audio_url"], obj["subtitles"])
+			case "alert":
+				fmt.Printf("mqtt alert: status=%v message=%v emotion=%v\n", obj["status"], obj["message"], obj["emotion"])
+			case "system":
+				fmt.Printf("mqtt system: command=%v\n", obj["command"])
+			case "custom":
+				fmt.Printf("mqtt custom: payload=%v\n", obj["payload"])
 			case "error":
 				_ = udpConn.Close()
 				wg.Wait()

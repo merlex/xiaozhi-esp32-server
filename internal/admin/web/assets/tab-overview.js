@@ -39,7 +39,7 @@ export async function renderOverview(ctx) {
       <div class="kpi-card">
         <div class="kpi-label">${esc(t('overview.devicesOnline'))}</div>
         <div class="kpi-value">${esc(onlineCount)} <span class="muted">/ ${esc(knownCount)}</span></div>
-        <div class="kpi-sub">${esc(t('overview.activeSessionsSub', { count: status.active_sessions ?? sessList.length }))}</div>
+        <div class="kpi-sub">${esc(t('overview.activeSessionsSub', { count: status.active_sessions ?? sessList.length }))}${status.mqttudp_enabled || (status.mqtt_connected_devices || 0) > 0 ? ` · MQTT: ${esc(status.mqtt_connected_devices || 0)}` : ''}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">${esc(t('overview.turnsSinceStart'))}</div>
