@@ -145,7 +145,8 @@ func (s *Service) Close() {
 }
 
 func (s *Service) authenticate(clientID, username, password, remoteAddr string) (mqttbroker.AuthInfo, error) {
-	cfg := s.prov.Get().Cfg.MQTTUDP
+	deps := s.prov.Get()
+	cfg := deps.Cfg.MQTTUDP
 	parts := strings.Split(clientID, "@@@")
 	if len(parts) != 3 {
 		return mqttbroker.AuthInfo{}, errors.New("client_id must have 3 parts separated by @@@")
@@ -169,6 +170,11 @@ func (s *Service) authenticate(clientID, username, password, remoteAddr string) 
 		}
 	}
 	macSafe := parts[1]
+	if deps.OTA != nil && deps.Cfg.OTA.Activation.Enabled && deps.Cfg.OTA.Activation.EnforceTransport {
+		if !deps.OTA.IsDeviceActivated(macSafe, deps.Cfg.Server.Auth) {
+			return mqttbroker.AuthInfo{}, mqttbroker.ErrNotAuthorized
+		}
+	}
 	return mqttbroker.AuthInfo{MacSafe: macSafe, DeviceID: macSafe}, nil
 }
 
@@ -209,6 +215,11 @@ func (s *Service) onConnect(c *mqttbroker.Client) {
 			defer release()
 			return d.Vision.Credentials(deviceID, "", "mqtt", ttl)
 		}),
+	}
+	if deps.Devices != nil {
+		if info, ok := deps.Devices.Get(deviceID); ok && info.OTAHasMCP20260728 && !info.OTAMCP20260728 {
+			opts = append(opts, mcp.WithModernAllowed(false))
+		}
 	}
 	client := c
 	dc := mcp.NewDeviceClient("", func(m protocol.MCPMessage) error {
@@ -353,6 +364,24 @@ func (s *Service) PublishToDevice(macSafe string, payload []byte) (bool, error) 
 		return false, err
 	}
 	return true, nil
+}
+
+// DisconnectDevice closes all MQTT client connections belonging to deviceID (normalizing ":" to "_").
+func (s *Service) DisconnectDevice(deviceID string) int {
+	if s == nil || s.broker == nil {
+		return 0
+	}
+	macSafe := strings.ReplaceAll(strings.TrimSpace(deviceID), ":", "_")
+	if macSafe == "" {
+		return 0
+	}
+	clients := s.broker.ClientsByMacSafe(macSafe)
+	closed := 0
+	for _, c := range clients {
+		_ = c.Close()
+		closed++
+	}
+	return closed
 }
 
 func (s *Service) onDisconnect(c *mqttbroker.Client) {

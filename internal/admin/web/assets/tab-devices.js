@@ -43,6 +43,7 @@ export async function renderDevices(ctx) {
             <thead>
               <tr>
                 <th>${esc(t('devices.colStatus'))}</th>
+                <th>${esc(t('devices.colActivation'))}</th>
                 <th>${esc(t('devices.colId'))}</th>
                 <th>${esc(t('devices.colModel'))}</th>
                 <th>${esc(t('devices.colFirmware'))}</th>
@@ -57,9 +58,10 @@ export async function renderDevices(ctx) {
               ${list.map((d) => `
                 <tr class="${d.online || d.mqtt_connected ? 'row-online' : ''}">
                   <td>${d.online ? `<span class="badge badge-ok">online (${esc(d.active_sessions)})</span>` : '<span class="badge badge-muted">offline</span>'}${d.mqtt_connected ? ` <span class="badge badge-info">${esc(t('devices.mqttConnected'))}</span>` : ''}</td>
+                  <td><span class="badge ${d.activation_status === 'activated' || d.activation_status === 'whitelisted' ? 'badge-ok' : (d.activation_status === 'pending' ? 'badge-warn' : 'badge-muted')}">${esc(d.activation_status ? t('ota.status.' + d.activation_status) : t('common.notProvided'))}</span></td>
                   <td class="mono">${esc(d.device_id)}</td>
                   <td>${esc(d.board_model || t('common.notProvided'))}</td>
-                  <td class="mono">${esc(d.firmware_version || t('common.notProvided'))}</td>
+                  <td class="mono">${esc(d.firmware_version || t('common.notProvided'))}${d.ota_target ? `<div><span class="badge badge-info">${esc(t('devices.otaTargetBadge', { version: d.ota_target.version }))}${d.ota_target.force ? ' · force' : ''}${d.ota_target.offered_at ? ' · offered' : ''}</span></div>` : ''}</td>
                   <td>${esc(d.last_transport || t('common.notProvided'))}</td>
                   <td class="num">${esc(d.sessions)}</td>
                   <td>${esc(fmtTime(d.last_seen))}</td>
@@ -109,6 +111,7 @@ async function openDeviceModal(ctx, deviceId) {
     <div style="margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
       ${detail.online ? `<span class="badge badge-ok">${esc(t('devices.statusOnline'))}</span>` : `<span class="badge badge-muted">${esc(t('devices.statusOffline'))}</span>`}
       ${detail.mqtt_connected ? `<span class="badge badge-info">${esc(t('devices.mqttConnected'))}</span>` : ''}
+      ${detail.activation_status ? `<span class="badge ${detail.activation_status === 'activated' || detail.activation_status === 'whitelisted' ? 'badge-ok' : (detail.activation_status === 'pending' ? 'badge-warn' : 'badge-muted')}">${esc(t('devices.colActivation'))}: ${esc(t('ota.status.' + detail.activation_status))}</span>` : ''}
       <span class="mono muted">${esc(t('devices.sessionsTotal', { count: d.sessions ?? 0 }))}</span>
       <button type="button" class="btn btn-sm btn-secondary" id="dd-events">${esc(t('devices.goEvents'))}</button>
       <button type="button" class="btn btn-sm btn-secondary" id="dd-stats">${esc(t('devices.goStats'))}</button>
@@ -120,6 +123,11 @@ async function openDeviceModal(ctx, deviceId) {
         <tr><td>board_model</td><td>${esc(d.board_model || np)}</td></tr>
         <tr><td>firmware_version</td><td class="mono">${esc(d.firmware_version || np)}</td></tr>
         <tr><td>ota_source / updated</td><td>${d.ota_updated_at ? `${esc(d.ota_source || 'ota')} · ${esc(fmtTime(d.ota_updated_at))}` : esc(np)}</td></tr>
+        <tr><td>ota_metadata</td><td class="mono">${esc(d.language || np)} · ${esc(d.chip_model || np)} · flash: ${d.flash_size ? esc(d.flash_size) : esc(np)} · client_id: ${esc(d.client_id || np)}</td></tr>
+        <tr><td>partitions</td><td class="mono">running: ${esc(d.running_partition || np)} · ota: ${d.ota_partition_size ? esc(d.ota_partition_size) : esc(np)} · assets: ${d.assets_partition_size ? esc(d.assets_partition_size) : esc(np)}</td></tr>
+        <tr><td>elf_sha256 / serial</td><td class="mono" title="${esc(d.elf_sha256 || '')}">${esc((d.elf_sha256 || '').slice(0, 16) || np)} · v${esc(d.activation_version || 1)} · ${esc(d.serial_number || np)}</td></tr>
+        <tr><td>ota_mcp_20260728</td><td>${d.ota_has_mcp_20260728 ? esc(d.ota_mcp_20260728 ? yes : no) : esc(np)}</td></tr>
+        <tr><td>ota_target</td><td class="mono">${detail.ota_target ? `${esc(detail.ota_target.version)} (${esc(detail.ota_target.firmware_id.slice(0, 8))})${detail.ota_target.force ? ' · force' : ''}${detail.ota_target.offered_at ? ' · offered' : ''}${detail.ota_target.updated_at ? ` · ${esc(fmtTime(detail.ota_target.updated_at))}` : ''}` : esc(np)}</td></tr>
         <tr><td>last_transport</td><td>${esc(d.last_transport || np)}</td></tr>
         <tr><td>ws_protocol_version</td><td>${d.ws_protocol_version ? `v${esc(d.ws_protocol_version)}` : esc(np)}</td></tr>
         <tr><td>last_revision</td><td class="mono">${esc(d.last_revision || np)}</td></tr>
@@ -139,8 +147,11 @@ async function openDeviceModal(ctx, deviceId) {
       <button type="button" class="btn btn-sm btn-secondary" data-cmd-open="emotion">${esc(t('devices.actionEmotion'))}</button>
       <button type="button" class="btn btn-sm btn-secondary" data-cmd-open="custom">${esc(t('devices.actionCustom'))}</button>
       <button type="button" class="btn btn-sm" id="dd-cmd-reboot">${esc(t('devices.actionReboot'))}</button>
+      <button type="button" class="btn btn-sm btn-secondary" id="dd-ota-target-btn">${esc(t('devices.otaTargetBtn'))}</button>
+      <button type="button" class="btn btn-sm btn-secondary" id="dd-ota-asset-btn">${esc(t('devices.otaPushAssetBtn'))}</button>
     </div>
     <div id="dd-cmd-form" class="card hidden" style="margin:8px 0;padding:10px"></div>
+    <div id="dd-ota-form" class="card hidden" style="margin:8px 0;padding:10px"></div>
     <div id="dd-cmd-status" class="notice hidden" role="status" aria-live="polite" style="margin:8px 0 12px"></div>
 
     <h3>${esc(t('devices.mcpTitle'))}</h3>
@@ -194,13 +205,93 @@ async function openDeviceModal(ctx, deviceId) {
   document.getElementById('dd-close').onclick = () => ctx.closeModal(modalId);
   document.getElementById('dd-events').onclick = () => { ctx.closeModal(modalId); ctx.navigate('events', { deviceId }); };
   document.getElementById('dd-stats').onclick = () => { ctx.closeModal(modalId); ctx.navigate('stats', { deviceId }); };
+  const otaFormEl = document.getElementById('dd-ota-form');
+  document.getElementById('dd-ota-target-btn').onclick = async () => {
+    if (!otaFormEl) return;
+    otaFormEl.className = 'card';
+    otaFormEl.innerHTML = `<p class="muted">${esc(t('common.refresh'))}...</p>`;
+    try {
+      const fws = await apiFetch('/admin/api/ota/firmware');
+      if (!isCurrentModal()) return;
+      const list = Array.isArray(fws) ? fws : [];
+      otaFormEl.innerHTML = `
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <select id="dd-target-fw">
+            ${list.map((f) => `<option value="${esc(f.id)}">${esc(f.board_model)} v${esc(f.version)} (${esc(f.status)})</option>`).join('')}
+          </select>
+          <label><input type="checkbox" id="dd-target-force"> force</label>
+          <button type="button" class="btn btn-sm btn-primary" id="dd-target-save">${esc(t('common.save'))}</button>
+          <button type="button" class="btn btn-sm" id="dd-target-clear">${esc(t('ota.clearTargetBtn'))}</button>
+        </div>`;
+      document.getElementById('dd-target-save').onclick = async () => {
+        const firmware_id = document.getElementById('dd-target-fw')?.value || '';
+        const force = Boolean(document.getElementById('dd-target-force')?.checked);
+        try {
+          await apiFetch('/admin/api/devices/' + encodeURIComponent(deviceId) + '/ota/target', {
+            method: 'POST',
+            body: { firmware_id, force },
+          });
+          showModalStatus(t('ota.targetSaved'), 'ok');
+        } catch (e) {
+          showModalStatus(e.message || String(e), 'err');
+        }
+      };
+      document.getElementById('dd-target-clear').onclick = async () => {
+        try {
+          await apiFetch('/admin/api/devices/' + encodeURIComponent(deviceId) + '/ota/target', {
+            method: 'POST',
+            body: { clear: true },
+          });
+          showModalStatus(t('ota.targetCleared'), 'ok');
+        } catch (e) {
+          showModalStatus(e.message || String(e), 'err');
+        }
+      };
+    } catch (e) {
+      if (isCurrentModal()) showModalStatus(e.message || String(e), 'err');
+    }
+  };
+  document.getElementById('dd-ota-asset-btn').onclick = async () => {
+    if (!otaFormEl) return;
+    otaFormEl.className = 'card';
+    otaFormEl.innerHTML = `<p class="muted">${esc(t('common.refresh'))}...</p>`;
+    try {
+      const assets = await apiFetch('/admin/api/ota/assets');
+      if (!isCurrentModal()) return;
+      const list = Array.isArray(assets) ? assets : [];
+      otaFormEl.innerHTML = `
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <select id="dd-asset-sel">
+            ${list.map((a) => `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.format)})</option>`).join('')}
+          </select>
+          <label><input type="checkbox" id="dd-asset-reboot" checked> ${esc(t('ota.rebootAfterPush'))}</label>
+          <label><input type="checkbox" id="dd-asset-confirm"> ${esc(t('ota.confirmPush'))}</label>
+          <button type="button" class="btn btn-sm btn-primary" id="dd-asset-send">${esc(t('devices.sendBtn'))}</button>
+        </div>`;
+      document.getElementById('dd-asset-send').onclick = async () => {
+        const asset_id = document.getElementById('dd-asset-sel')?.value || '';
+        const reboot = Boolean(document.getElementById('dd-asset-reboot')?.checked);
+        const confirm = Boolean(document.getElementById('dd-asset-confirm')?.checked);
+        try {
+          const res = await apiFetch('/admin/api/devices/' + encodeURIComponent(deviceId) + '/ota/push-asset', {
+            method: 'POST',
+            body: { asset_id, reboot, confirm },
+          });
+          showModalStatus(t('ota.pushAssetOk') + (res?.warning ? ` (${res.warning})` : ''), 'ok');
+        } catch (e) {
+          showModalStatus(e.message || String(e), 'err');
+        }
+      };
+    } catch (e) {
+      if (isCurrentModal()) showModalStatus(e.message || String(e), 'err');
+    }
+  };
   const sendCmd = async (action, payload) => {
     try {
       showModalStatus(t('devices.cmdSending'), 'info');
       const res = await apiFetch('/admin/api/devices/' + encodeURIComponent(deviceId) + '/' + action, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: payload,
       });
       if (!isCurrentModal()) return;
       const warn = res?.warning ? ` (${res.warning})` : '';

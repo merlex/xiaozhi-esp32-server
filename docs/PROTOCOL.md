@@ -6,7 +6,10 @@
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| POST | `/xiaozhi/ota/` | OTA: параметры подключения + `server_time` + `firmware` |
+| POST | `/xiaozhi/ota/` | OTA: параметры подключения + `server_time` + `firmware` (+ `activation` при включённой активации) |
+| POST | `/xiaozhi/ota/activate` | активация устройства v1 (code pending `202` → `200`) / v2 (eFuse `HMAC-SHA256` challenge-response) |
+| GET, HEAD | `/xiaozhi/ota/firmware/<32 hex>.bin` | потоковая раздача прошивки ESP-IDF с явным `Content-Length` |
+| GET, HEAD | `/xiaozhi/ota/assets/<32 hex>.bin` | потоковая раздача бандла ассетов (LVGL / BundleFS / raw) с явным `Content-Length` |
 | POST | `/xiaozhi/vision/explain` | локальный Vision/Explain для `self.camera.take_photo` (`multipart/form-data` с `question` и `file`) |
 | POST | `/xiaozhi/device-media/upload/<64 hex>.jpg` | одноразовая загрузка JPEG-скриншота экрана от устройства (`multipart/form-data`, поле `file`) |
 | GET, HEAD | `/xiaozhi/device-media/preview/<64 hex>.<ext>` | временная раздача изображения для `self.screen.preview_image` с явным `Content-Length` |
@@ -51,7 +54,9 @@
 
 `mac_safe` — `device-id`, в котором `:` заменено на `_`; `model_safe` — `device-model`, где `:` и пробел заменены на `_`.
 Пароль MQTT подписывается при непустом `mqttudp.signature_key` **независимо** от `server.auth.enabled`.
-Для отображения в админ-панели сервер сохраняет в `device.Registry` только **фактически переданные** в OTA модель и версию прошивки (значения по умолчанию `"default"`/`"0.0.0"` в реестр не записываются), не увеличивая счётчик сессий; при `mqttudp.enabled: true` используется ключ `mac_safe` для корреляции с MQTT+UDP-сессиями. Из `hello` сохраняются только согласованные `audio_params`, `ws_protocol_version` (для WebSocket) и флаги `features` (`aec`, `mcp`, `mcp_20260728`, `udp_probe`, `glyph_push`), а также согласованные `mcp_protocol_version` и `vision_capable`, без сырых payload и секретов. Wire-формат сообщений не изменён.
+Сервер также разбирает `Accept-Language`/`language`, `Serial-Number`, `Activation-Version`, `chip_model_name`, `flash_size`, `minimum_free_heap_size` (строка или число), `partition_table`, `ota.label`, `application.elf_sha256`, `protocol.features.mcp_20260728` и `User-Agent` (`BOARD/VERSION` fallback). Для отображения в админ-панели сохраняются фактически переданные поля OTA без затирания `Capabilities.MCP20260728` или `HelloUpdatedAt`. При включённой `ota.activation.enabled` неактивированные устройства получают блок `activation` (`message`, `challenge`, `timeout_ms`, и 6-значный ASCII `code` для ручного подтверждения) без блоков `websocket`/`mqtt`; в `strict_v2` запросы v1 получают `403`. При `enforce_transport: true` неактивированные устройства получают WS `403` и MQTT `CONNACK 5`.
+Выбор прошивки учитывает per-device `target` (с одноразовым `force: 1` через `offered_at`) и `active` релиз по `(board_model, chip_model)`, проверяя `size <= ota_partition_size` и `len(url) <= 255`. Сравнение dot-версий (`CompareDotVersion`) трактует завершающие нулевые сегменты как равные (например, `2.5.4.0 == 2.5.4`), что консервативнее `Ota::IsNewVersionAvailable` в прошивке и исключает лишние перепрошивки.
+Из `hello` сохраняются только согласованные `audio_params`, `ws_protocol_version` (для WebSocket) и флаги `features` (`aec`, `mcp`, `mcp_20260728`, `udp_probe`, `glyph_push`), а также согласованные `mcp_protocol_version` и `vision_capable`, без сырых payload и секретов. Wire-формат сообщений не изменён.
 
 Токен WebSocket (upstream HMAC, не JWT):
 
@@ -60,6 +65,31 @@ token = base64url_nopad(HMAC-SHA256(server.auth.secret, client_id + "|" + device
 ```
 
 Выдаётся, если `server.auth.enabled` и (`allowed_devices` пуст или устройство не в списке). Устройство из `allowed_devices` допускается без токена.
+
+### Активация `POST /xiaozhi/ota/activate`
+
+Заголовки: `Device-Id` (обязателен), `Activation-Version` (`1` или `2`, по умолчанию `1`), `Serial-Number` (обязателен для v2).
+
+Тело запроса:
+- v1: `{}` (или пустое тело).
+- v2: плоский JSON (без обёртки `Payload`), соответствующий `xiaozhi-esp32` (`main/ota.cc`, `docs/ota.md` §4):
+
+```json
+{
+  "algorithm": "hmac-sha256",
+  "serial_number": "EXAMPLE-SERIAL-0001",
+  "challenge": "22222222-3333-4444-8555-666666666666",
+  "hmac": "<64 lowercase hex HMAC-SHA256(key, challenge)>"
+}
+```
+
+Ответы:
+- `200` — устройство активировано (или активация выключена / устройство в `allowed_devices`);
+- `202` — активация ожидает подтверждения (в `mode: "code"` `challenge` сохраняется между опросами устройства до привязки/TTL/ротации);
+- `400` — отсутствует `Device-Id` или нет активного `pending`;
+- `401` — неверный HMAC, `challenge`, `algorithm`, `serial_number` или неизвестный ключ в `hmac_auto`/`strict_v2`;
+- `403` — попытка v1-активации в `mode: "strict_v2"`;
+- `429` — превышен лимит неудачных попыток (20/мин на `(IP, device_id)`). Активированные устройства проверяются до лимита и получают `200`.
 
 ## 2. WebSocket `/xiaozhi/v1/`
 

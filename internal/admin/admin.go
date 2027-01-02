@@ -24,16 +24,17 @@ import (
 var webFS embed.FS
 
 const (
-	maxSettingsBodyBytes = 256 * 1024
-	maxTestBodyBytes     = 64 * 1024
-	maxSnapshotBodyBytes = 4 * 1024
-	maxPreviewBodyBytes  = 2*1024*1024 + 64*1024
-	maxConcurrentProbes  = 4
-	maxConcurrentQueries = 8
-	maxHistoryRange      = 31 * 24 * time.Hour
-	maxFilterLen         = 128
-	maxKindLen           = 64
-	maxCursorLen         = 512
+	maxSettingsBodyBytes    = 256 * 1024
+	maxTestBodyBytes        = 64 * 1024
+	maxSnapshotBodyBytes    = 4 * 1024
+	maxPreviewBodyBytes     = 2*1024*1024 + 64*1024
+	maxConcurrentProbes     = 4
+	maxConcurrentQueries    = 8
+	maxConcurrentOTAUploads = 2
+	maxHistoryRange         = 31 * 24 * time.Hour
+	maxFilterLen            = 128
+	maxKindLen              = 64
+	maxCursorLen            = 512
 )
 
 // EventQuery carries parsed GET /admin/api/events filters.
@@ -80,16 +81,33 @@ type Backend interface {
 	CallDeviceMCPTool(ctx context.Context, deviceID, reqHost string, body []byte) (any, int)
 	DeviceMCPSnapshot(ctx context.Context, deviceID, reqHost string, body []byte) (any, int)
 	DeviceMCPPreview(ctx context.Context, deviceID, reqHost, contentType string, body []byte) (any, int)
+	OTAActivations() (any, int)
+	BindOTAActivation(body []byte) (any, int)
+	RevokeOTAActivation(deviceID string, disconnect bool) (any, int)
+	OTAV2Keys() (any, int)
+	SetOTAV2Key(body []byte) (any, int)
+	DeleteOTAV2Key(serial string) (any, int)
+	OTAFirmwareList() (any, int)
+	OTAUploadLimit(kind string) int64
+	UploadOTAFirmware(ctx context.Context, contentType string, body io.Reader) (any, int)
+	PatchOTAFirmware(id string, body []byte) (any, int)
+	DeleteOTAFirmware(id string, force bool) (any, int)
+	OTAAssetsList() (any, int)
+	UploadOTAAsset(ctx context.Context, contentType string, body io.Reader) (any, int)
+	DeleteOTAAsset(id string) (any, int)
+	SetDeviceOTATarget(deviceID string, body []byte) (any, int)
+	PushDeviceOTAAsset(ctx context.Context, deviceID, reqHost string, body []byte) (any, int)
 	Reload() error
 }
 
 // Handler serves /admin/, /admin/assets/*, and /admin/api/*.
 type Handler struct {
-	token    string
-	backend  Backend
-	logger   *slog.Logger
-	probeSem chan struct{}
-	querySem chan struct{}
+	token     string
+	backend   Backend
+	logger    *slog.Logger
+	probeSem  chan struct{}
+	querySem  chan struct{}
+	uploadSem chan struct{}
 
 	rlMu  sync.Mutex
 	fails map[string][]time.Time
@@ -100,12 +118,13 @@ func New(token string, b Backend, logger *slog.Logger) *Handler {
 		logger = slog.Default()
 	}
 	return &Handler{
-		token:    token,
-		backend:  b,
-		logger:   logger,
-		probeSem: make(chan struct{}, maxConcurrentProbes),
-		querySem: make(chan struct{}, maxConcurrentQueries),
-		fails:    map[string][]time.Time{},
+		token:     token,
+		backend:   b,
+		logger:    logger,
+		probeSem:  make(chan struct{}, maxConcurrentProbes),
+		querySem:  make(chan struct{}, maxConcurrentQueries),
+		uploadSem: make(chan struct{}, maxConcurrentOTAUploads),
+		fails:     map[string][]time.Time{},
 	}
 }
 
@@ -272,6 +291,25 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 				out, status := h.backend.SendDeviceCommand(r.Context(), id, action, r.Host, body)
 				writeJSON(w, status, out)
 				return
+			case "ota/target", "ota/push-asset":
+				if r.Method != http.MethodPost {
+					writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+					return
+				}
+				body, code, err := readLimitedBody(w, r, maxTestBodyBytes)
+				if err != nil {
+					writeJSON(w, code, map[string]any{"error": err.Error()})
+					return
+				}
+				var out any
+				var status int
+				if action == "ota/target" {
+					out, status = h.backend.SetDeviceOTATarget(id, body)
+				} else {
+					out, status = h.backend.PushDeviceOTAAsset(r.Context(), id, r.Host, body)
+				}
+				writeJSON(w, status, out)
+				return
 			default:
 				writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
 				return
@@ -292,6 +330,11 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, detail)
+		return
+	}
+
+	if strings.HasPrefix(r.URL.Path, "/admin/api/ota/") {
+		h.handleOTAAPI(w, r)
 		return
 	}
 
@@ -623,6 +666,160 @@ func validateTimeRange(from, to time.Time) error {
 		return errors.New("time range exceeds maximum of 31 days")
 	}
 	return nil
+}
+
+func (h *Handler) handleOTAAPI(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	switch {
+	case p == "/admin/api/ota/activations":
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		out, status := h.backend.OTAActivations()
+		writeJSON(w, status, out)
+	case p == "/admin/api/ota/activations/bind":
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		body, code, err := readLimitedBody(w, r, maxTestBodyBytes)
+		if err != nil {
+			writeJSON(w, code, map[string]any{"error": err.Error()})
+			return
+		}
+		out, status := h.backend.BindOTAActivation(body)
+		writeJSON(w, status, out)
+	case strings.HasPrefix(p, "/admin/api/ota/activations/"):
+		if r.Method != http.MethodDelete {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		rawID := strings.TrimPrefix(p, "/admin/api/ota/activations/")
+		id, err := url.PathUnescape(rawID)
+		if err != nil || strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid device id"})
+			return
+		}
+		disconnect := r.URL.Query().Get("disconnect") == "1" || r.URL.Query().Get("disconnect") == "true"
+		out, status := h.backend.RevokeOTAActivation(id, disconnect)
+		writeJSON(w, status, out)
+	case p == "/admin/api/ota/v2-keys":
+		switch r.Method {
+		case http.MethodGet:
+			out, status := h.backend.OTAV2Keys()
+			writeJSON(w, status, out)
+		case http.MethodPost:
+			body, code, err := readLimitedBody(w, r, maxTestBodyBytes)
+			if err != nil {
+				writeJSON(w, code, map[string]any{"error": err.Error()})
+				return
+			}
+			out, status := h.backend.SetOTAV2Key(body)
+			writeJSON(w, status, out)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		}
+	case strings.HasPrefix(p, "/admin/api/ota/v2-keys/"):
+		if r.Method != http.MethodDelete {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		rawSerial := strings.TrimPrefix(p, "/admin/api/ota/v2-keys/")
+		serial, err := url.PathUnescape(rawSerial)
+		if err != nil || strings.TrimSpace(serial) == "" || strings.Contains(serial, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid serial_number"})
+			return
+		}
+		out, status := h.backend.DeleteOTAV2Key(serial)
+		writeJSON(w, status, out)
+	case p == "/admin/api/ota/firmware":
+		switch r.Method {
+		case http.MethodGet:
+			out, status := h.backend.OTAFirmwareList()
+			writeJSON(w, status, out)
+		case http.MethodPost:
+			select {
+			case h.uploadSem <- struct{}{}:
+				defer func() { <-h.uploadSem }()
+			default:
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many concurrent uploads"})
+				return
+			}
+			limit := h.backend.OTAUploadLimit("firmware")
+			if limit <= 0 {
+				limit = 8 * 1024 * 1024
+			}
+			// Stream multipart body directly to disk without buffering in RAM.
+			limitedBody := http.MaxBytesReader(w, r.Body, limit+64*1024)
+			out, status := h.backend.UploadOTAFirmware(r.Context(), r.Header.Get("Content-Type"), limitedBody)
+			writeJSON(w, status, out)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		}
+	case strings.HasPrefix(p, "/admin/api/ota/firmware/"):
+		rawID := strings.TrimPrefix(p, "/admin/api/ota/firmware/")
+		id, err := url.PathUnescape(rawID)
+		if err != nil || strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid firmware id"})
+			return
+		}
+		switch r.Method {
+		case http.MethodPatch:
+			body, code, err := readLimitedBody(w, r, maxTestBodyBytes)
+			if err != nil {
+				writeJSON(w, code, map[string]any{"error": err.Error()})
+				return
+			}
+			out, status := h.backend.PatchOTAFirmware(id, body)
+			writeJSON(w, status, out)
+		case http.MethodDelete:
+			force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+			out, status := h.backend.DeleteOTAFirmware(id, force)
+			writeJSON(w, status, out)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		}
+	case p == "/admin/api/ota/assets":
+		switch r.Method {
+		case http.MethodGet:
+			out, status := h.backend.OTAAssetsList()
+			writeJSON(w, status, out)
+		case http.MethodPost:
+			select {
+			case h.uploadSem <- struct{}{}:
+				defer func() { <-h.uploadSem }()
+			default:
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many concurrent uploads"})
+				return
+			}
+			limit := h.backend.OTAUploadLimit("asset")
+			if limit <= 0 {
+				limit = 8 * 1024 * 1024
+			}
+			// Stream multipart body directly to disk without buffering in RAM.
+			limitedBody := http.MaxBytesReader(w, r.Body, limit+64*1024)
+			out, status := h.backend.UploadOTAAsset(r.Context(), r.Header.Get("Content-Type"), limitedBody)
+			writeJSON(w, status, out)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		}
+	case strings.HasPrefix(p, "/admin/api/ota/assets/"):
+		if r.Method != http.MethodDelete {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		rawID := strings.TrimPrefix(p, "/admin/api/ota/assets/")
+		id, err := url.PathUnescape(rawID)
+		if err != nil || strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid asset id"})
+			return
+		}
+		out, status := h.backend.DeleteOTAAsset(id)
+		writeJSON(w, status, out)
+	default:
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

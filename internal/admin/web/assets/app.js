@@ -4,6 +4,7 @@ import { renderOverview } from './tab-overview.js';
 import { renderConfig } from './tab-config.js';
 import { renderSkills } from './tab-skills.js';
 import { renderDevices } from './tab-devices.js';
+import { renderOTA } from './tab-ota.js';
 import { renderEvents } from './tab-events.js';
 import { renderStats } from './tab-stats.js';
 
@@ -12,6 +13,7 @@ const TABS = {
   config: { render: renderConfig, pollMs: 0 },
   skills: { render: renderSkills, pollMs: 10000 },
   devices: { render: renderDevices, pollMs: 5000 },
+  ota: { render: renderOTA, pollMs: 10000 },
   events: { render: renderEvents, pollMs: 8000 },
   stats: { render: renderStats, pollMs: 15000 },
 };

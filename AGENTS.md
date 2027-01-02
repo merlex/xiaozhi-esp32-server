@@ -48,11 +48,13 @@ go run ./cmd/xiaozhi-go -config configs/config.yaml
 
 Format changed Go files with `gofmt`. Add regression tests in the affected
 package and cover cross-transport behavior in `tests/e2e`. Tests use mock
-providers and need permission to bind local sockets.
+providers and need permission to bind local sockets. After making changes, run
+the linter together with the tests and fix any reported issues.
 
 ```sh
 CGO_ENABLED=0 go build ./...
 go vet ./...
+golangci-lint run ./...
 go test -race ./...
 ```
 

@@ -528,6 +528,80 @@ func (c *Collector) RecordWakeWord(deviceID, sessionID, mode, outcome string) {
 	})
 }
 
+// RecordOTACheck logs an OTA check without storing activation codes, challenges, or serial numbers.
+func (c *Collector) RecordOTACheck(deviceID, outcome, errCode, boardModel, version string) {
+	if c == nil || !c.enabled {
+		return
+	}
+	out := normalizeOutcome(outcome)
+	level := "info"
+	if out != "ok" {
+		level = "warn"
+	}
+	msg := "ota check " + out
+	if bm := clampString(boardModel, 64); bm != "" {
+		msg += " board=" + bm
+	}
+	if v := clampString(version, 32); v != "" {
+		msg += " version=" + v
+	}
+	c.Emit(Event{
+		TS:        c.nowFn(),
+		Level:     level,
+		Kind:      "ota_check",
+		DeviceID:  deviceID,
+		Stage:     "ota",
+		Outcome:   out,
+		ErrorCode: errCode,
+		Message:   msg,
+	})
+}
+
+// RecordOTAActivate logs a device activation attempt without storing codes, challenges, HMACs, or keys.
+func (c *Collector) RecordOTAActivate(deviceID string, actVersion int, outcome, errCode string) {
+	if c == nil || !c.enabled {
+		return
+	}
+	out := normalizeOutcome(outcome)
+	level := "info"
+	if out != "ok" {
+		level = "warn"
+	}
+	msg := "ota activate v" + strconv.Itoa(actVersion) + " " + out
+	c.Emit(Event{
+		TS:        c.nowFn(),
+		Level:     level,
+		Kind:      "ota_activate",
+		DeviceID:  deviceID,
+		Stage:     "ota",
+		Outcome:   out,
+		ErrorCode: errCode,
+		Message:   msg,
+	})
+}
+
+// RecordOTAAdmin logs an admin OTA action (bind, revoke, upload, target, push-asset) without secrets.
+func (c *Collector) RecordOTAAdmin(action, targetID, outcome, errCode string) {
+	if c == nil || !c.enabled {
+		return
+	}
+	out := normalizeOutcome(outcome)
+	level := "info"
+	if out != "ok" {
+		level = "warn"
+	}
+	c.Emit(Event{
+		TS:        c.nowFn(),
+		Level:     level,
+		Kind:      "device_command",
+		DeviceID:  targetID,
+		Stage:     "ota",
+		Outcome:   out,
+		ErrorCode: errCode,
+		Message:   "ota admin " + clampString(action, 40) + " " + out,
+	})
+}
+
 // RecordRadio records online radio playback lifecycle and duration.
 func (c *Collector) RecordRadio(deviceID, sessionID string, turnID uint64, kind string, dur time.Duration, isErr bool, errCode string) {
 	if c == nil || !c.enabled {

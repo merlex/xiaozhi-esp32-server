@@ -39,22 +39,34 @@ type TextFontMeta struct {
 
 // Info describes a known device.
 type Info struct {
-	DeviceID          string            `json:"device_id"`
-	LastSeen          int64             `json:"last_seen"`
-	Sessions          int               `json:"sessions"`
-	LastAddr          string            `json:"last_addr,omitempty"`
-	BoardModel        string            `json:"board_model,omitempty"`
-	FirmwareVersion   string            `json:"firmware_version,omitempty"`
-	OTAUpdatedAt      int64             `json:"ota_updated_at,omitempty"`
-	OTASource         string            `json:"ota_source,omitempty"`
-	LastTransport     string            `json:"last_transport,omitempty"`
-	WSProtocolVersion int               `json:"ws_protocol_version,omitempty"`
-	LastSessionAt     int64             `json:"last_session_at,omitempty"`
-	LastRevision      string            `json:"last_revision,omitempty"`
-	AudioParams       *AudioMeta        `json:"audio_params,omitempty"`
-	Capabilities      *CapabilitiesMeta `json:"capabilities,omitempty"`
-	TextFont          *TextFontMeta     `json:"text_font,omitempty"`
-	HelloUpdatedAt    int64             `json:"hello_updated_at,omitempty"`
+	DeviceID            string            `json:"device_id"`
+	LastSeen            int64             `json:"last_seen"`
+	Sessions            int               `json:"sessions"`
+	LastAddr            string            `json:"last_addr,omitempty"`
+	BoardModel          string            `json:"board_model,omitempty"`
+	FirmwareVersion     string            `json:"firmware_version,omitempty"`
+	OTAUpdatedAt        int64             `json:"ota_updated_at,omitempty"`
+	OTASource           string            `json:"ota_source,omitempty"`
+	Language            string            `json:"language,omitempty"`
+	ChipModel           string            `json:"chip_model,omitempty"`
+	FlashSize           uint64            `json:"flash_size,omitempty"`
+	OTAPartitionSize    uint64            `json:"ota_partition_size,omitempty"`
+	AssetsPartitionSize uint64            `json:"assets_partition_size,omitempty"`
+	RunningPartition    string            `json:"running_partition,omitempty"`
+	ELFSHA256           string            `json:"elf_sha256,omitempty"`
+	ActivationVersion   int               `json:"activation_version,omitempty"`
+	SerialNumber        string            `json:"serial_number,omitempty"`
+	ClientID            string            `json:"client_id,omitempty"`
+	OTAHasMCP20260728   bool              `json:"ota_has_mcp_20260728,omitempty"`
+	OTAMCP20260728      bool              `json:"ota_mcp_20260728,omitempty"`
+	LastTransport       string            `json:"last_transport,omitempty"`
+	WSProtocolVersion   int               `json:"ws_protocol_version,omitempty"`
+	LastSessionAt       int64             `json:"last_session_at,omitempty"`
+	LastRevision        string            `json:"last_revision,omitempty"`
+	AudioParams         *AudioMeta        `json:"audio_params,omitempty"`
+	Capabilities        *CapabilitiesMeta `json:"capabilities,omitempty"`
+	TextFont            *TextFontMeta     `json:"text_font,omitempty"`
+	HelloUpdatedAt      int64             `json:"hello_updated_at,omitempty"`
 }
 
 const activityFlushInterval = 10 * time.Second
@@ -263,9 +275,40 @@ func (r *Registry) ObserveMQTTOnline(deviceID, addr string) {
 	r.scheduleFlushLocked(false)
 }
 
+// OTAPatch carries metadata extracted from an OTA request.
+// Omitted (empty/zero) fields never overwrite previously known values,
+// except OTAHasMCP20260728/OTAMCP20260728 which always reflect the latest OTA request.
+type OTAPatch struct {
+	Addr                string
+	BoardModel          string
+	FirmwareVersion     string
+	Language            string
+	ChipModel           string
+	FlashSize           uint64
+	OTAPartitionSize    uint64
+	AssetsPartitionSize uint64
+	RunningPartition    string
+	ELFSHA256           string
+	ActivationVersion   int
+	SerialNumber        string
+	ClientID            string
+	HasMCP20260728      bool
+	MCP20260728         bool
+}
+
 // ObserveOTA records metadata actually supplied in an OTA request without
 // incrementing the session counter or overwriting existing values with blanks.
 func (r *Registry) ObserveOTA(deviceID, addr, model, version string) {
+	r.ObserveOTAPatch(deviceID, OTAPatch{
+		Addr:            addr,
+		BoardModel:      model,
+		FirmwareVersion: version,
+	})
+}
+
+// ObserveOTAPatch merges OTA metadata into the device record without modifying
+// Capabilities.MCP20260728 or HelloUpdatedAt.
+func (r *Registry) ObserveOTAPatch(deviceID string, patch OTAPatch) {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
 		return
@@ -275,14 +318,50 @@ func (r *Registry) ObserveOTA(deviceID, addr, model, version string) {
 	defer r.mu.Unlock()
 	info := r.ensureLocked(deviceID)
 	info.LastSeen = now
-	if a := strings.TrimSpace(addr); a != "" {
+	if a := strings.TrimSpace(patch.Addr); a != "" {
 		info.LastAddr = a
 	}
-	if m := strings.TrimSpace(model); m != "" {
+	if m := strings.TrimSpace(patch.BoardModel); m != "" {
 		info.BoardModel = m
 	}
-	if v := strings.TrimSpace(version); v != "" {
+	if v := strings.TrimSpace(patch.FirmwareVersion); v != "" {
 		info.FirmwareVersion = v
+	}
+	if l := strings.TrimSpace(patch.Language); l != "" {
+		info.Language = l
+	}
+	if cm := strings.TrimSpace(patch.ChipModel); cm != "" {
+		info.ChipModel = cm
+	}
+	if patch.FlashSize > 0 {
+		info.FlashSize = patch.FlashSize
+	}
+	if patch.OTAPartitionSize > 0 {
+		info.OTAPartitionSize = patch.OTAPartitionSize
+	}
+	if patch.AssetsPartitionSize > 0 {
+		info.AssetsPartitionSize = patch.AssetsPartitionSize
+	}
+	if rp := strings.TrimSpace(patch.RunningPartition); rp != "" {
+		info.RunningPartition = rp
+	}
+	if es := strings.ToLower(strings.TrimSpace(patch.ELFSHA256)); es != "" {
+		info.ELFSHA256 = es
+	}
+	if patch.ActivationVersion > 0 {
+		info.ActivationVersion = patch.ActivationVersion
+	}
+	if sn := strings.TrimSpace(patch.SerialNumber); sn != "" {
+		info.SerialNumber = sn
+	}
+	if cid := strings.TrimSpace(patch.ClientID); cid != "" {
+		info.ClientID = cid
+	}
+	info.OTAHasMCP20260728 = patch.HasMCP20260728
+	if patch.HasMCP20260728 {
+		info.OTAMCP20260728 = patch.MCP20260728
+	} else {
+		info.OTAMCP20260728 = false
 	}
 	info.OTAUpdatedAt = now
 	info.OTASource = "ota"

@@ -100,6 +100,7 @@ type Config struct {
 	Observability ObservabilityConfig `yaml:"observability"`
 	Notify        NotifyConfig        `yaml:"notify"`
 	GlyphPush     GlyphPushConfig     `yaml:"glyph_push"`
+	OTA           OTAConfig           `yaml:"ota"`
 	MQTTUDP       MQTTUDPConfig       `yaml:"mqttudp"`
 	Log           LogConfig           `yaml:"log"`
 }
@@ -121,14 +122,22 @@ type AuthConfig struct {
 	AllowedDevices []string `yaml:"allowed_devices"`
 }
 
-// HasAllowedDevice reports whether device is in the whitelist.
+// HasAllowedDevice reports whether device is in the whitelist (normalizing ":" / "_" and case).
 func (a AuthConfig) HasAllowedDevice(deviceID string) bool {
+	want := normalizeAllowedDeviceID(deviceID)
+	if want == "" {
+		return false
+	}
 	for _, d := range a.AllowedDevices {
-		if d == deviceID {
+		if normalizeAllowedDeviceID(d) == want {
 			return true
 		}
 	}
 	return false
+}
+
+func normalizeAllowedDeviceID(id string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(id), ":", "_"))
 }
 
 type ChatConfig struct {
@@ -390,6 +399,26 @@ type ObservabilityConfig struct {
 	QueueSize     int      `yaml:"queue_size"`
 }
 
+// OTAConfig configures device activation, firmware release catalog, and asset hosting.
+type OTAConfig struct {
+	StorageDir       string              `yaml:"storage_dir"`
+	MaxFirmwareBytes int64               `yaml:"max_firmware_bytes"`
+	MaxAssetBytes    int64               `yaml:"max_asset_bytes"`
+	MaxStorageBytes  int64               `yaml:"max_storage_bytes"`
+	Activation       OTAActivationConfig `yaml:"activation"`
+}
+
+// OTAActivationConfig configures v1 (code) and v2 (eFuse HMAC-SHA256) device activation.
+type OTAActivationConfig struct {
+	Enabled          bool     `yaml:"enabled"`
+	Mode             string   `yaml:"mode"` // code | hmac_auto | strict_v2
+	CodeTTL          Duration `yaml:"code_ttl"`
+	MaxPending       int      `yaml:"max_pending"`
+	EnforceTransport bool     `yaml:"enforce_transport"`
+	HMACMasterKey    string   `yaml:"hmac_master_key"`  // env: XIAOZHI_OTA_HMAC_MASTER_KEY
+	MessageTemplate  string   `yaml:"message_template"` // optional; {code} placeholder
+}
+
 type LogConfig struct {
 	Level  string `yaml:"level"`
 	Format string `yaml:"format"` // text | json
@@ -549,6 +578,19 @@ func Default() *Config {
 			MaxGlyphs:      64,
 			MaxBitmapBytes: 65536,
 		},
+		OTA: OTAConfig{
+			StorageDir:       "data/ota",
+			MaxFirmwareBytes: 8 * 1024 * 1024,
+			MaxAssetBytes:    8 * 1024 * 1024,
+			MaxStorageBytes:  256 * 1024 * 1024,
+			Activation: OTAActivationConfig{
+				Enabled:          false,
+				Mode:             "code",
+				CodeTTL:          Duration(10 * time.Minute),
+				MaxPending:       256,
+				EnforceTransport: true,
+			},
+		},
 		MQTTUDP: MQTTUDPConfig{
 			MQTTListen:       "0.0.0.0:1883",
 			MQTTExternalHost: "127.0.0.1",
@@ -616,6 +658,7 @@ func ApplyEnv(c *Config) map[string]bool {
 	set(&c.Tools.Search.APIKey, "XIAOZHI_TOOLS_SEARCH_API_KEY", "tools.search.api_key")
 	set(&c.Tools.Search.FolderID, "XIAOZHI_TOOLS_SEARCH_FOLDER_ID", "tools.search.folder_id")
 	set(&c.MQTTUDP.SignatureKey, "XIAOZHI_MQTT_SIGNATURE_KEY", "mqttudp.signature_key")
+	set(&c.OTA.Activation.HMACMasterKey, "XIAOZHI_OTA_HMAC_MASTER_KEY", "ota.activation.hmac_master_key")
 	set(&c.Admin.Token, "XIAOZHI_ADMIN_TOKEN", "admin.token")
 	return locked
 }
@@ -1064,6 +1107,42 @@ func (c *Config) Validate() error {
 			c.GlyphPush.Manifests[i] = m
 		}
 	}
+	c.OTA.StorageDir = strings.TrimSpace(c.OTA.StorageDir)
+	if c.OTA.StorageDir == "" {
+		return fmt.Errorf("ota.storage_dir is required")
+	}
+	const (
+		minOTABinBytes = 64 * 1024
+		maxOTABinBytes = 32 * 1024 * 1024
+	)
+	if c.OTA.MaxFirmwareBytes < minOTABinBytes || c.OTA.MaxFirmwareBytes > maxOTABinBytes {
+		return fmt.Errorf("ota.max_firmware_bytes must be in [%d, %d], got %d", minOTABinBytes, maxOTABinBytes, c.OTA.MaxFirmwareBytes)
+	}
+	if c.OTA.MaxAssetBytes < minOTABinBytes || c.OTA.MaxAssetBytes > maxOTABinBytes {
+		return fmt.Errorf("ota.max_asset_bytes must be in [%d, %d], got %d", minOTABinBytes, maxOTABinBytes, c.OTA.MaxAssetBytes)
+	}
+	minStorage := c.OTA.MaxFirmwareBytes
+	if c.OTA.MaxAssetBytes > minStorage {
+		minStorage = c.OTA.MaxAssetBytes
+	}
+	if c.OTA.MaxStorageBytes < minStorage {
+		return fmt.Errorf("ota.max_storage_bytes must be >= max(ota.max_firmware_bytes, ota.max_asset_bytes) (%d), got %d", minStorage, c.OTA.MaxStorageBytes)
+	}
+	c.OTA.Activation.Mode = strings.ToLower(strings.TrimSpace(c.OTA.Activation.Mode))
+	if c.OTA.Activation.Mode == "" {
+		c.OTA.Activation.Mode = "code"
+	}
+	switch c.OTA.Activation.Mode {
+	case "code", "hmac_auto", "strict_v2":
+	default:
+		return fmt.Errorf("ota.activation.mode must be \"code\", \"hmac_auto\" or \"strict_v2\", got %q", c.OTA.Activation.Mode)
+	}
+	if c.OTA.Activation.CodeTTL.D() < 30*time.Second {
+		return fmt.Errorf("ota.activation.code_ttl must be >= 30s, got %s", c.OTA.Activation.CodeTTL.D())
+	}
+	if c.OTA.Activation.MaxPending < 1 {
+		return fmt.Errorf("ota.activation.max_pending must be >= 1, got %d", c.OTA.Activation.MaxPending)
+	}
 	if c.MQTTUDP.Enabled {
 		for name, addr := range map[string]string{"mqttudp.mqtt_listen": c.MQTTUDP.MQTTListen, "mqttudp.udp_listen": c.MQTTUDP.UDPListen} {
 			if _, _, err := net.SplitHostPort(addr); err != nil {
@@ -1096,7 +1175,8 @@ func maskMap(m map[string]any) {
 	for k, v := range m {
 		lk := strings.ToLower(k)
 		isSecret := strings.Contains(lk, "secret") || strings.Contains(lk, "token") ||
-			strings.Contains(lk, "api_key") || strings.Contains(lk, "signature_key") || strings.Contains(lk, "password")
+			strings.Contains(lk, "api_key") || strings.Contains(lk, "signature_key") ||
+			strings.Contains(lk, "master_key") || strings.Contains(lk, "hmac_key") || strings.Contains(lk, "password")
 		maskAllValues := lk == "env" || lk == "headers" || lk == "extra_headers"
 		switch tv := v.(type) {
 		case map[string]any:

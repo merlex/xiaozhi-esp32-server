@@ -21,9 +21,19 @@ cmd/xiaozhi-go ── internal/app
     ├── internal/glyphs (pure-Go CBIN v1 loader)
     ├── internal/notify (bounded in-memory TTL clip store)
     ├── internal/devmedia (bounded in-memory TTL upload/preview store)
+    ├── internal/ota (persistent activation v1/v2, firmware/assets catalog & streaming hosting)
     ├── internal/vision (HMAC tokens + OpenAI-compatible VLM client)
     └── internal/protocol
 ```
+
+## OTA, раздача прошивок/ассетов и активация устройств
+
+- `internal/ota.Manager` создаётся один раз на уровне `App` и передаётся во все вызовы `runtime.Build`/`runtime.Prepare` (`app.New`, `app.Reload`, `app.PatchSettings`) через `runtime.WithOTA`, поэтому `POST /admin/api/reload` и `PATCH /admin/api/settings` не теряют pending-коды, v2-ключи и каталог.
+- Динамические параметры `ota.*` читаются через callback `func() config.OTAConfig`; `ota.storage_dir` попадает в `startup_snapshot` (`restart_required`), `ota.activation.hmac_master_key` маскируется и участвует в `computeRevision`.
+- Активация v1/v2 (`code`, `hmac_auto`, `strict_v2`) сохраняет `activations.json` и `v2_keys.json` атомарно (`0600`). В `mode: "code"` `challenge` сохраняется между `202`-опросами ESP32 и сжигается при `activated`/TTL/ротации; ограниченный rate-limiter (≤ 4096 записей) возвращает `429` после 20 неудач/мин.
+- При `ota.activation.enabled && enforce_transport` неактивированные устройства (вне нормализованного `server.auth.allowed_devices`) получают WS `403` и MQTT `CONNACK 5` (`mqttbroker.ErrNotAuthorized`).
+- Загрузка `.bin` в Admin API идёт потоково через `io.Reader` + `multipart.NewReader` без буферизации 32 МиБ в RAM; раздача идёт через `os.OpenRoot` + `http.ServeContent` с явным `Content-Length`. Одноразовый `force: 1` использует `offered_at`, чтобы не зацикливать перепрошивку и поддерживать reflash той же версии.
+- `protocol.features.mcp_20260728` из OTA хранится отдельно (`OTAHasMCP20260728`/`OTAMCP20260728`) и не затирает `Capabilities.MCP20260728` / `HelloUpdatedAt`; на MQTT `onConnect` передаёт `mcp.WithModernAllowed(false)` только при явном `false`.
 
 ## Push-команды и уведомления устройства
 
