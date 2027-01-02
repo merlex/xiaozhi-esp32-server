@@ -13,6 +13,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/asr"
 	"github.com/merlex/xiaozhi-esp32-server/internal/config"
 	"github.com/merlex/xiaozhi-esp32-server/internal/device"
+	"github.com/merlex/xiaozhi-esp32-server/internal/devmedia"
 	"github.com/merlex/xiaozhi-esp32-server/internal/dialog"
 	"github.com/merlex/xiaozhi-esp32-server/internal/llm"
 	"github.com/merlex/xiaozhi-esp32-server/internal/logging"
@@ -28,6 +29,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools/builtin"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tts"
+	"github.com/merlex/xiaozhi-esp32-server/internal/vision"
 )
 
 const Version = "0.1.0"
@@ -45,6 +47,8 @@ type App struct {
 	obs             *observability.Collector
 	notifyStore     *notify.Store
 	notifySem       chan struct{}
+	visionTokens    *vision.TokenManager
+	devmediaStore   *devmedia.Store
 	httpSrv         *server.HTTP
 	wsSrv           *server.WS
 	mqttSvc         *mqttudp.Service
@@ -83,11 +87,31 @@ func New(configPath string) (*App, error) {
 	devices := device.NewRegistry(cfg.Chat.RegistryFile)
 	history := dialog.NewStore(cfg.Chat.HistoryDir)
 	obs := observability.New(cfg.Observability)
+	visionTokens, err := vision.NewTokenManager()
+	if err != nil {
+		obs.Close(context.Background())
+		return nil, err
+	}
+	a := &App{
+		configPath:    configPath,
+		logger:        logger,
+		levelVar:      lv,
+		metrics:       m,
+		sessions:      sessions,
+		devices:       devices,
+		history:       history,
+		obs:           obs,
+		visionTokens:  visionTokens,
+		devmediaStore: devmedia.NewStore(devmedia.DefaultLimits),
+		loaded:        loaded,
+	}
 	deps, err := xruntime.Build(
 		cfg, logger, history, devices, sessions, m,
 		xruntime.WithRevision(loaded.Revision),
 		xruntime.WithObservability(obs),
 		xruntime.WithToolProviders(builtin.NewProvider(cfg)),
+		xruntime.WithVisionTokens(visionTokens),
+		xruntime.WithHTTPAddr(a.HTTPAddr),
 	)
 	if err != nil {
 		obs.Close(context.Background())
@@ -102,21 +126,10 @@ func New(configPath string) (*App, error) {
 			MaxBytes: c.MaxBytes,
 		}
 	})
-	a := &App{
-		configPath:      configPath,
-		logger:          logger,
-		levelVar:        lv,
-		prov:            prov,
-		metrics:         m,
-		sessions:        sessions,
-		devices:         devices,
-		history:         history,
-		obs:             obs,
-		notifyStore:     notifyStore,
-		notifySem:       make(chan struct{}, maxNotifyConcurrency),
-		loaded:          loaded,
-		startupSnapshot: buildStartupSnapshot(cfg, loaded.SettingsPath),
-	}
+	a.prov = prov
+	a.notifyStore = notifyStore
+	a.notifySem = make(chan struct{}, maxNotifyConcurrency)
+	a.startupSnapshot = buildStartupSnapshot(cfg, loaded.SettingsPath)
 	if cfg.MQTTUDP.Enabled {
 		a.mqttSvc = mqttudp.New(prov, logger)
 	}
@@ -124,7 +137,7 @@ func New(configPath string) (*App, error) {
 	if cfg.AdminEnabled() {
 		adminH = admin.New(cfg.Admin.Token, a, logger)
 	}
-	a.httpSrv = server.NewHTTP(prov, adminH, notifyStore, logger)
+	a.httpSrv = server.NewHTTP(prov, adminH, notifyStore, a.devmediaStore, logger)
 	a.wsSrv = server.NewWS(prov, logger)
 	return a, nil
 }
@@ -167,10 +180,20 @@ func (a *App) shutdown() {
 }
 
 // HTTPAddr returns the bound HTTP address (after Run/Start).
-func (a *App) HTTPAddr() string { return a.httpSrv.Addr() }
+func (a *App) HTTPAddr() string {
+	if a == nil || a.httpSrv == nil {
+		return ""
+	}
+	return a.httpSrv.Addr()
+}
 
 // WSAddr returns the bound WS address.
-func (a *App) WSAddr() string { return a.wsSrv.Addr() }
+func (a *App) WSAddr() string {
+	if a == nil || a.wsSrv == nil {
+		return ""
+	}
+	return a.wsSrv.Addr()
+}
 
 // Reload re-reads the base config + overlay and atomically swaps providers/config for new sessions.
 func (a *App) Reload() error {
@@ -186,6 +209,8 @@ func (a *App) Reload() error {
 		xruntime.WithRevision(loaded.Revision),
 		xruntime.WithObservability(a.obs),
 		xruntime.WithToolProviders(builtin.NewProvider(cfg)),
+		xruntime.WithVisionTokens(a.visionTokens),
+		xruntime.WithHTTPAddr(a.HTTPAddr),
 	)
 	if err != nil {
 		return err

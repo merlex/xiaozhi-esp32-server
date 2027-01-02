@@ -223,14 +223,16 @@ func ParseHello(data []byte) (*Hello, error) {
 
 // Features holds the parsed features object of a hello message.
 type Features struct {
-	HasUDPProbe  bool
-	UDPProbe     bool
-	HasAEC       bool
-	AEC          bool
-	HasMCP       bool
-	MCP          bool
-	HasGlyphPush bool
-	GlyphPush    bool
+	HasUDPProbe    bool
+	UDPProbe       bool
+	HasAEC         bool
+	AEC            bool
+	HasMCP         bool
+	MCP            bool
+	HasMCP20260728 bool
+	MCP20260728    bool
+	HasGlyphPush   bool
+	GlyphPush      bool
 }
 
 func parseStrictBool(raw json.RawMessage, field string) (bool, error) {
@@ -285,6 +287,13 @@ func ParseMQTTFeatures(raw json.RawMessage) (Features, error) {
 			f.MCP = b
 		}
 	}
+	if v, ok := obj["mcp_20260728"]; ok {
+		var b bool
+		if err := json.Unmarshal(v, &b); err == nil {
+			f.HasMCP20260728 = true
+			f.MCP20260728 = b
+		}
+	}
 	return f, nil
 }
 
@@ -310,6 +319,13 @@ func ParseWSFeatures(raw json.RawMessage) Features {
 		if err := json.Unmarshal(v, &b); err == nil {
 			f.HasMCP = true
 			f.MCP = b
+		}
+	}
+	if v, ok := obj["mcp_20260728"]; ok {
+		var b bool
+		if err := json.Unmarshal(v, &b); err == nil {
+			f.HasMCP20260728 = true
+			f.MCP20260728 = b
 		}
 	}
 	if v, ok := obj["glyph_push"]; ok {

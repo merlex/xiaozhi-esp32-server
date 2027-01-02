@@ -94,7 +94,7 @@ export async function renderEvents(ctx) {
         </select>
         <select id="ev-kind" aria-label="${esc(t('events.kindAria'))}">
           <option value="">${esc(t('events.allKinds'))}</option>
-          ${['session_connect','session_disconnect','turn_start','turn_finish','turn_abort','stage_error','tool_call','radio_start','radio_stop','radio_error','config_change','device_command','wake_word'].map((k) =>
+          ${['session_connect','session_disconnect','turn_start','turn_finish','turn_abort','stage_error','tool_call','vision_explain','radio_start','radio_stop','radio_error','config_change','device_command','wake_word'].map((k) =>
             `<option value="${k}" ${filters.kind === k ? 'selected' : ''}>${k}</option>`
           ).join('')}
         </select>

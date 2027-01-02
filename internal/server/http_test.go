@@ -31,7 +31,7 @@ func newHTTPForTest(t *testing.T, mutate func(*config.Config)) *HTTP {
 		mutate(cfg)
 	}
 	prov := xruntime.NewProvider(&xruntime.Deps{Cfg: cfg, Logger: discardLogger()})
-	return NewHTTP(prov, nil, nil, discardLogger())
+	return NewHTTP(prov, nil, nil, nil, discardLogger())
 }
 
 func postOTA(t *testing.T, srv *httptest.Server, deviceID, clientID, model, version string) (*http.Response, *protocol.OTAResponse) {
@@ -217,7 +217,7 @@ func TestNotifyAudioEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	prov := xruntime.NewProvider(&xruntime.Deps{Cfg: cfg, Logger: discardLogger()})
-	h := NewHTTP(prov, nil, store, discardLogger())
+	h := NewHTTP(prov, nil, store, nil, discardLogger())
 	srv := httptest.NewServer(h.Handler())
 	defer srv.Close()
 

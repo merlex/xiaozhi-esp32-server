@@ -126,7 +126,7 @@ async function openDeviceModal(ctx, deviceId) {
         <tr><td>last_seen</td><td>${esc(fmtTime(d.last_seen))}</td></tr>
         <tr><td>last_addr</td><td class="mono">${esc(d.last_addr || np)}</td></tr>
         <tr><td>audio_params</td><td class="mono">${audio ? `${esc(audio.format)} ${esc(audio.sample_rate)}Hz ${esc(audio.channels)}ch ${esc(audio.frame_duration)}ms` : esc(np)}</td></tr>
-        <tr><td>capabilities</td><td>${caps ? `AEC: ${esc(caps.aec ? yes : no)} · MCP: ${esc(caps.mcp ? yes : no)} · UDP probe: ${esc(caps.udp_probe ? yes : no)} · glyph_push: ${esc(caps.glyph_push ? yes : no)}` : esc(np)}</td></tr>
+        <tr><td>capabilities</td><td>${caps ? `AEC: ${esc(caps.aec ? yes : no)} · MCP: ${esc(caps.mcp ? yes : no)} · MCP 2026-07-28: ${esc(caps.mcp_20260728 ? yes : no)} · MCP protocol: ${esc(caps.mcp_protocol_version || np)} · Vision: ${esc(caps.vision_capable ? yes : no)} · UDP probe: ${esc(caps.udp_probe ? yes : no)} · glyph_push: ${esc(caps.glyph_push ? yes : no)}` : esc(np)}</td></tr>
         <tr><td>text_font</td><td class="mono">${tf ? `${esc(tf.bundle)} / ${esc(tf.charset)} / ${esc(tf.size)}px / ${esc(tf.bpp)}bpp` : esc(np)}</td></tr>
         <tr><td>hello_updated_at</td><td>${d.hello_updated_at ? esc(fmtTime(d.hello_updated_at)) : esc(np)}</td></tr>
       </tbody>
@@ -142,6 +142,15 @@ async function openDeviceModal(ctx, deviceId) {
     </div>
     <div id="dd-cmd-form" class="card hidden" style="margin:8px 0;padding:10px"></div>
     <div id="dd-cmd-status" class="notice hidden" role="status" aria-live="polite" style="margin:8px 0 12px"></div>
+
+    <h3>${esc(t('devices.mcpTitle'))}</h3>
+    <div class="card" style="margin:8px 0 12px;padding:10px">
+      <div id="dd-mcp-badges" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px"></div>
+      <div id="dd-mcp-result" class="notice hidden" role="status" aria-live="polite" style="margin:0 0 8px"></div>
+      <div id="dd-mcp-form" class="card hidden" style="margin:0 0 8px;padding:10px"></div>
+      <div id="dd-mcp-tools" class="table-wrap"></div>
+      <div id="dd-mcp-image" style="margin-top:8px"></div>
+    </div>
 
     <h3>${esc(t('devices.activeSessionsTitle', { count: sessions.length }))}</h3>
     ${sessions.length === 0 ? `<p class="muted">${esc(t('devices.noActiveSessions'))}</p>` : `
@@ -319,4 +328,314 @@ async function openDeviceModal(ctx, deviceId) {
       }
     };
   });
+
+  const mcpPrefix = '/admin/api/devices/' + encodeURIComponent(deviceId) + '/mcp';
+  const mcpBadgesEl = document.getElementById('dd-mcp-badges');
+  const mcpResultEl = document.getElementById('dd-mcp-result');
+  const mcpFormEl = document.getElementById('dd-mcp-form');
+  const mcpToolsEl = document.getElementById('dd-mcp-tools');
+  const mcpImageEl = document.getElementById('dd-mcp-image');
+  let mcpToolsData = [];
+  let mcpAllowFirmware = false;
+  const mcpCurrent = () => !ctx.isStale() && mcpToolsEl && document.contains(mcpToolsEl);
+  const showMCPStatus = (msg, kind = 'info') => {
+    if (!mcpCurrent()) return;
+    if (!msg) {
+      mcpResultEl.className = 'notice hidden';
+      mcpResultEl.textContent = '';
+      return;
+    }
+    mcpResultEl.className = `notice notice-${kind}`;
+    mcpResultEl.textContent = msg;
+  };
+  const resetMCPForm = () => {
+    if (mcpFormEl) {
+      mcpFormEl.className = 'card hidden';
+      mcpFormEl.innerHTML = '';
+    }
+  };
+  const clip = (s, n = 400) => {
+    const str = String(s ?? '');
+    return str.length > n ? str.slice(0, n) + '…' : str;
+  };
+  const toolSchemaText = (tool) => {
+    const raw = tool?.input_schema;
+    if (!raw) return '';
+    if (typeof raw === 'string') return raw.trim();
+    if (typeof raw === 'object') {
+      try {
+        return Object.keys(raw).length ? JSON.stringify(raw, null, 2) : '';
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  };
+  const callMCP = async (name, args = {}, confirm = false) => {
+    showMCPStatus(t('devices.mcpCalling'), 'info');
+    try {
+      const res = await apiFetch(mcpPrefix + '/call', {
+        method: 'POST',
+        body: { name, arguments: args, confirm: !!confirm },
+      });
+      if (!mcpCurrent()) return;
+      if (res && res.is_error) {
+        showMCPStatus(t('devices.mcpCallToolErr', { content: clip(res.content || '') }), 'err');
+      } else {
+        showMCPStatus(t('devices.mcpCallOk', { content: clip(res?.content || 'ok') }), 'ok');
+      }
+    } catch (e) {
+      if (mcpCurrent()) showMCPStatus(e.message || String(e), 'err');
+    }
+  };
+  const renderSnapshotForm = () => {
+    if (!mcpFormEl) return;
+    resetMCPForm();
+    mcpFormEl.className = 'card';
+    mcpFormEl.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <div style="font-weight:600">${esc(t('devices.mcpSnapshotTitle'))}</div>
+        <label>${esc(t('devices.mcpQualityLabel'))}
+          <input type="number" id="dd-mcp-quality" min="1" max="100" value="80" style="width:90px">
+        </label>
+        <div style="display:flex;gap:8px;justify-content:flex-end">
+          <button type="button" class="btn btn-sm btn-primary" id="dd-mcp-snapshot-btn">${esc(t('devices.mcpSnapshotBtn'))}</button>
+        </div>
+      </div>`;
+    document.getElementById('dd-mcp-snapshot-btn').onclick = async () => {
+      const quality = Number(document.getElementById('dd-mcp-quality').value || 80);
+      if (!Number.isInteger(quality) || quality < 1 || quality > 100) {
+        showMCPStatus(t('devices.mcpQualityInvalid'), 'err');
+        return;
+      }
+      showMCPStatus(t('devices.mcpCalling'), 'info');
+      try {
+        const res = await apiFetch(mcpPrefix + '/snapshot', { method: 'POST', body: { quality } });
+        if (!mcpCurrent()) return;
+        showMCPStatus(t('devices.mcpSnapshotOk', { bytes: res?.bytes ?? 0 }), 'ok');
+        if (res?.data_base64 && mcpImageEl) {
+          const img = document.createElement('img');
+          img.alt = t('devices.mcpImageAlt');
+          img.style.maxWidth = '100%';
+          img.style.borderRadius = '6px';
+          img.src = 'data:image/jpeg;base64,' + res.data_base64;
+          mcpImageEl.innerHTML = '';
+          mcpImageEl.appendChild(img);
+        }
+      } catch (e) {
+        if (mcpCurrent()) showMCPStatus(e.message || String(e), 'err');
+      }
+    };
+  };
+  const renderPreviewForm = () => {
+    if (!mcpFormEl) return;
+    resetMCPForm();
+    mcpFormEl.className = 'card';
+    mcpFormEl.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <div style="font-weight:600">${esc(t('devices.mcpPreviewTitle'))}</div>
+        <label>${esc(t('devices.mcpPreviewFileLabel'))}
+          <input type="file" id="dd-mcp-preview-file" accept="image/*">
+        </label>
+        <label>${esc(t('devices.mcpPreviewUrlLabel'))}
+          <input type="text" id="dd-mcp-preview-url" placeholder="https://example.com/image.png">
+        </label>
+        <p class="muted" style="margin:0">${esc(t('devices.mcpPreviewHint'))}</p>
+        <div style="display:flex;gap:8px;justify-content:flex-end">
+          <button type="button" class="btn btn-sm btn-primary" id="dd-mcp-preview-btn">${esc(t('devices.mcpPreviewBtn'))}</button>
+        </div>
+      </div>`;
+    document.getElementById('dd-mcp-preview-btn').onclick = async () => {
+      const fileInput = document.getElementById('dd-mcp-preview-file');
+      const urlInput = document.getElementById('dd-mcp-preview-url');
+      const file = fileInput?.files && fileInput.files[0];
+      const url = (urlInput?.value || '').trim();
+      if (!file && !url) {
+        showMCPStatus(t('devices.valueRequired'), 'err');
+        return;
+      }
+      showMCPStatus(t('devices.mcpCalling'), 'info');
+      try {
+        let res;
+        if (file) {
+          const fd = new FormData();
+          fd.append('file', file);
+          res = await apiFetch(mcpPrefix + '/preview', { method: 'POST', body: fd });
+        } else {
+          res = await apiFetch(mcpPrefix + '/preview', { method: 'POST', body: { url } });
+        }
+        if (!mcpCurrent()) return;
+        showMCPStatus(t('devices.mcpPreviewOk', { bytes: res?.bytes ?? 0 }), 'ok');
+      } catch (e) {
+        if (mcpCurrent()) showMCPStatus(e.message || String(e), 'err');
+      }
+    };
+  };
+  const renderFirmwareForm = (tool) => {
+    if (!mcpFormEl) return;
+    resetMCPForm();
+    if (mcpAllowFirmware !== true) {
+      showMCPStatus(t('devices.mcpFirmwareDisabledHint'), 'err');
+      return;
+    }
+    mcpFormEl.className = 'card';
+    mcpFormEl.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <div style="font-weight:600">${esc(tool.name)}</div>
+        <label>${esc(t('devices.mcpFirmwareUrlLabel'))}
+          <input type="text" id="dd-mcp-fw-url" placeholder="https://example.com/firmware.bin">
+        </label>
+        <div style="display:flex;gap:8px;justify-content:flex-end">
+          <button type="button" class="btn btn-sm btn-primary" id="dd-mcp-fw-btn">${esc(t('devices.mcpFirmwareBtn'))}</button>
+        </div>
+      </div>`;
+    document.getElementById('dd-mcp-fw-btn').onclick = async () => {
+      const url = (document.getElementById('dd-mcp-fw-url')?.value || '').trim();
+      if (!url) {
+        showMCPStatus(t('devices.valueRequired'), 'err');
+        return;
+      }
+      if (!window.confirm(t('devices.mcpConfirmFirmware', { name: tool.name, url }))) return;
+      await callMCP(tool.name, { url }, true);
+    };
+  };
+  const renderGenericForm = (tool) => {
+    if (!mcpFormEl) return;
+    resetMCPForm();
+    mcpFormEl.className = 'card';
+    const needConfirm = (tool.risk || 'safe') !== 'safe';
+    const confirmHtml = needConfirm
+      ? `<label><input type="checkbox" id="dd-mcp-generic-confirm"> ${esc(t('devices.mcpGenericConfirmLabel'))}</label>`
+      : '';
+    const schema = toolSchemaText(tool);
+    const schemaHtml = schema
+      ? `<details><summary>${esc(t('devices.mcpSchemaLabel'))}</summary><pre class="mono" style="white-space:pre-wrap;margin:4px 0 0;font-size:12px">${esc(schema)}</pre></details>`
+      : '';
+    mcpFormEl.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <div class="mono" style="font-weight:600">${esc(tool.name)}</div>
+        ${schemaHtml}
+        <label>${esc(t('devices.mcpGenericArgsLabel'))}
+          <textarea id="dd-mcp-generic-args" rows="3" class="mono">{}</textarea>
+        </label>
+        ${confirmHtml}
+        <div style="display:flex;gap:8px;justify-content:flex-end">
+          <button type="button" class="btn btn-sm btn-primary" id="dd-mcp-generic-btn">${esc(t('devices.mcpGenericBtn'))}</button>
+        </div>
+      </div>`;
+    document.getElementById('dd-mcp-generic-btn').onclick = async () => {
+      let args;
+      try { args = JSON.parse(document.getElementById('dd-mcp-generic-args').value || '{}'); } catch { args = null; }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        showMCPStatus(t('devices.invalidJson'), 'err');
+        return;
+      }
+      const confirmed = Boolean(document.getElementById('dd-mcp-generic-confirm')?.checked);
+      if (needConfirm && !confirmed) {
+        showMCPStatus(t('devices.mcpConfirmRequired'), 'err');
+        return;
+      }
+      await callMCP(tool.name, args, confirmed);
+    };
+  };
+  const renderMCP = (data) => {
+    if (!mcpCurrent()) return;
+    mcpAllowFirmware = Boolean(data?.allow_firmware_tools);
+    mcpToolsData = Array.isArray(data?.tools) ? data.tools : [];
+    if (mcpBadgesEl) {
+      const proto = data?.protocol_version || t('common.notProvided');
+      const transport = data?.transport || t('common.notProvided');
+      mcpBadgesEl.innerHTML = `
+        <span class="badge badge-muted">${esc(t('devices.mcpTransport', { value: transport }))}</span>
+        <span class="badge badge-info">${esc(t('devices.mcpProtocol', { version: proto }))}</span>
+        <span class="badge ${data?.vision_capable ? 'badge-ok' : 'badge-muted'}">${esc(t('devices.mcpVision', { value: data?.vision_capable ? t('common.yes') : t('common.no') }))}</span>
+        <span class="badge ${mcpAllowFirmware ? 'badge-warn' : 'badge-muted'}">${esc(t('devices.mcpFirmwareTools', { value: mcpAllowFirmware ? t('common.on') : t('common.off') }))}</span>
+      `;
+    }
+    if (!mcpToolsEl) return;
+    if (mcpToolsData.length === 0) {
+      mcpToolsEl.innerHTML = `<p class="muted">${esc(t('devices.mcpNoTools'))}</p>`;
+      return;
+    }
+    const rows = mcpToolsData.map((tool) => {
+      const name = tool.name || '';
+      const risk = tool.risk || 'safe';
+      const riskLabel = risk === 'firmware' ? t('devices.mcpRiskFirmware') : (risk === 'confirm' ? t('devices.mcpRiskConfirm') : t('devices.mcpRiskSafe'));
+      const riskClass = risk === 'safe' ? 'badge-ok' : (risk === 'firmware' ? 'badge-warn' : 'badge-info');
+      let action = 'generic';
+      let actionLabel = t('devices.mcpCall');
+      if (name === 'self.get_system_info' || name === 'self.screen.get_info') {
+        action = 'run'; actionLabel = t('devices.mcpRun');
+      } else if (name === 'self.screen.snapshot') {
+        action = 'snapshot'; actionLabel = t('devices.mcpSnapshot');
+      } else if (name === 'self.screen.preview_image') {
+        action = 'preview'; actionLabel = t('devices.mcpPreview');
+      } else if (name === 'self.reboot') {
+        action = 'reboot'; actionLabel = t('devices.mcpReboot');
+      } else if (name === 'self.upgrade_firmware' || name === 'self.assets.set_download_url') {
+        action = 'firmware'; actionLabel = t('devices.mcpFirmwareUrl');
+      }
+      const disabled = tool.enabled === false ? 'disabled' : '';
+      const schema = toolSchemaText(tool);
+      const schemaHtml = schema
+        ? `<details style="margin-top:4px"><summary>${esc(t('devices.mcpSchemaLabel'))}</summary><pre class="mono" style="white-space:pre-wrap;margin:4px 0 0;font-size:11px">${esc(schema)}</pre></details>`
+        : '';
+      return `
+        <tr>
+          <td class="mono">${esc(name)}</td>
+          <td>
+            <span class="badge ${tool.user_only ? 'badge-info' : 'badge-muted'}">${esc(tool.user_only ? t('devices.mcpUserOnly') : t('devices.mcpModelFacing'))}</span>
+            <span class="badge ${riskClass}">${esc(riskLabel)}</span>
+            ${tool.enabled === false ? `<span class="badge badge-warn">${esc(t('devices.mcpToolDisabled'))}</span>` : ''}
+          </td>
+          <td class="muted" style="max-width:340px;word-break:break-word">${esc(tool.description || '')}${schemaHtml}</td>
+          <td><button type="button" class="btn btn-sm btn-secondary" data-mcp-action="${action}" data-mcp-tool="${esc(name)}" ${disabled}>${esc(actionLabel)}</button></td>
+        </tr>`;
+    }).join('');
+    mcpToolsEl.innerHTML = `
+      <table>
+        <thead><tr>
+          <th>${esc(t('devices.mcpColTool'))}</th>
+          <th>${esc(t('devices.mcpColBadges'))}</th>
+          <th>${esc(t('devices.mcpColDescription'))}</th>
+          <th></th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+      </table>${mcpAllowFirmware ? '' : `<p class="muted" style="margin:8px 0 0">${esc(t('devices.mcpFirmwareDisabledHint'))}</p>`}`;
+    mcpToolsEl.querySelectorAll('button[data-mcp-action]').forEach((btn) => {
+      btn.onclick = async () => {
+        const name = btn.dataset.mcpTool;
+        const action = btn.dataset.mcpAction;
+        const tool = mcpToolsData.find((x) => x.name === name) || { name, risk: 'confirm' };
+        resetMCPForm();
+        showMCPStatus('');
+        if (action === 'run') {
+          await callMCP(name, {}, false);
+        } else if (action === 'reboot') {
+          if (!window.confirm(t('devices.mcpConfirmReboot', { id: deviceId }))) return;
+          await callMCP(name, {}, true);
+        } else if (action === 'snapshot') {
+          renderSnapshotForm();
+        } else if (action === 'preview') {
+          renderPreviewForm();
+        } else if (action === 'firmware') {
+          renderFirmwareForm(tool);
+        } else {
+          renderGenericForm(tool);
+        }
+      };
+    });
+  };
+  const loadMCP = async () => {
+    try {
+      const data = await apiFetch(mcpPrefix + '/tools');
+      if (!mcpCurrent()) return;
+      renderMCP(data);
+    } catch (e) {
+      if (!mcpCurrent()) return;
+      if (mcpBadgesEl) mcpBadgesEl.innerHTML = '';
+      if (mcpToolsEl) mcpToolsEl.innerHTML = `<p class="muted">${esc(t('devices.mcpUnavailable', { err: e.message || String(e) }))}</p>`;
+    }
+  };
+  loadMCP();
 }

@@ -807,6 +807,55 @@ func TestAbortOutsideLateWindowCancelsThinking(t *testing.T) {
 	waitUntil(t, "T2 cancelled outside late window", func() bool { return env.sess.CurrentTurnID() == 0 })
 }
 
+func TestLongToolOverrideDoesNotConsumeLLMBudget(t *testing.T) {
+	checkNoLeaks(t)
+	var toolResult string
+	prov := &fakeToolProvider{
+		defs: []tools.ToolDef{{
+			Name:            "camera_slow",
+			Provider:        "builtin",
+			Description:     "slow tool",
+			TimeoutOverride: 600 * time.Millisecond,
+		}},
+		fn: func(ctx context.Context, _ tools.CallContext, _ string, _ json.RawMessage) (tools.Result, error) {
+			time.Sleep(260 * time.Millisecond)
+			return tools.Result{Content: "photo ok"}, nil
+		},
+	}
+	env := newToolTestEnv(t, prov, func(c *config.Config) {
+		c.Chat.LLMTimeout = config.Duration(150 * time.Millisecond)
+		c.MCP.ToolTimeout = config.Duration(100 * time.Millisecond)
+	})
+	attachTools(env, prov)
+
+	var calls atomic.Int32
+	env.llm.setWithTools(func(_ context.Context, msgs []llm.Message, _ []llm.ToolDef, _ func(string)) (llm.StreamResult, error) {
+		if calls.Add(1) == 1 {
+			return llm.StreamResult{ToolCalls: []llm.ToolCall{{
+				ID:       "slow1",
+				Type:     "function",
+				Function: llm.ToolFunction{Name: "builtin__camera_slow", Arguments: `{}`},
+			}}}, nil
+		}
+		for _, m := range msgs {
+			if m.Role == "tool" && m.ToolCallID == "slow1" {
+				toolResult = m.Content
+			}
+		}
+		return llm.StreamResult{Content: "Готово."}, nil
+	})
+	env.hello("opus")
+	waitFor(t, env.out.jsonCh, "hello", func(m map[string]any) bool { return m["type"] == "hello" })
+	env.sendJSON(map[string]any{"type": "listen", "state": "detect", "text": "сделай фото"})
+	waitFor(t, env.out.jsonCh, "tts stop", func(m map[string]any) bool { return m["type"] == "tts" && m["state"] == "stop" })
+	if calls.Load() != 2 || !strings.Contains(toolResult, "photo ok") {
+		t.Fatalf("long tool call consumed LLM budget: calls=%d toolResult=%q", calls.Load(), toolResult)
+	}
+	if env.met.LLMBudgetExceeded.Load() != 0 {
+		t.Fatalf("llm budget exceeded counter=%d", env.met.LLMBudgetExceeded.Load())
+	}
+}
+
 func TestDeviceMCPIsolationPerSession(t *testing.T) {
 	checkNoLeaks(t)
 
@@ -824,7 +873,7 @@ func TestDeviceMCPIsolationPerSession(t *testing.T) {
 	helloMCP, _ := json.Marshal(map[string]any{
 		"type": "hello", "version": 1, "transport": "websocket",
 		"audio_params": map[string]any{"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60},
-		"features":     map[string]any{"mcp": true},
+		"features":     map[string]any{"mcp": true, "mcp_20260728": false},
 	})
 	env1.sess.EnqueueJSON(helloMCP)
 	waitFor(t, env1.out.jsonCh, "env1 hello", func(m map[string]any) bool { return m["type"] == "hello" })

@@ -449,6 +449,40 @@ func (c *Collector) RecordToolCall(deviceID, sessionID string, turnID uint64, to
 	})
 }
 
+// RecordVisionExplain records a Vision HTTP endpoint outcome and latency without
+// storing images, questions, tokens, or VLM answer text.
+func (c *Collector) RecordVisionExplain(deviceID, outcome, errorCode string, imageBytes int, dur time.Duration) {
+	if c == nil || !c.enabled {
+		return
+	}
+	now := c.nowFn()
+	out := normalizeOutcome(outcome)
+	ms := float64(dur.Microseconds()) / 1000.0
+	c.mutateBucket(now, deviceID, func(b *DeviceBucket) {
+		addLatency(b, "vision", ms)
+		if out != "ok" {
+			addStageError(b, "vision")
+		}
+	})
+	level := "info"
+	kind := "vision_explain"
+	if out != "ok" {
+		level = "warn"
+		kind = "stage_error"
+	}
+	c.Emit(Event{
+		TS:         now,
+		Level:      level,
+		Kind:       kind,
+		DeviceID:   deviceID,
+		Stage:      "vision",
+		DurationMS: ms,
+		Outcome:    out,
+		ErrorCode:  errorCode,
+		Message:    "vision explain " + out + " image_bytes=" + strconv.Itoa(imageBytes),
+	})
+}
+
 // RecordDeviceCommand logs an admin push command audit event without storing
 // notification text, alert messages, or custom.payload bodies.
 func (c *Collector) RecordDeviceCommand(deviceID, cmdType, transport, outcome, errCode string) {

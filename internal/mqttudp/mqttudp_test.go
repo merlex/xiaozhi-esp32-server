@@ -89,6 +89,7 @@ type harness struct {
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	cfg := config.Default()
+	cfg.MCP.Device.Enabled = false
 	cfg.Chat.IdleTimeout = 0
 	cfg.Chat.HistoryDir = t.TempDir()
 	cfg.Chat.RegistryFile = t.TempDir() + "/registry.json"

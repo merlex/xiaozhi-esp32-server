@@ -94,6 +94,7 @@ type Config struct {
 	LLM           LLMConfig           `yaml:"llm"`
 	TTS           TTSConfig           `yaml:"tts"`
 	MCP           MCPConfig           `yaml:"mcp"`
+	Vision        VisionConfig        `yaml:"vision"`
 	Tools         ToolsConfig         `yaml:"tools"`
 	Media         MediaConfig         `yaml:"media"`
 	Observability ObservabilityConfig `yaml:"observability"`
@@ -297,8 +298,33 @@ type MCPConfig struct {
 }
 
 type MCPDeviceConfig struct {
-	Enabled bool     `yaml:"enabled"`
-	Timeout Duration `yaml:"timeout"`
+	Enabled            bool     `yaml:"enabled"`
+	Timeout            Duration `yaml:"timeout"`
+	AllowFirmwareTools bool     `yaml:"allow_firmware_tools"`
+}
+
+type VisionConfig struct {
+	Enabled               bool               `yaml:"enabled"`
+	Provider              string             `yaml:"provider"` // openai | external
+	PublicURL             string             `yaml:"public_url"`
+	ExternalURL           string             `yaml:"external_url"`
+	ExternalToken         string             `yaml:"external_token"`
+	MaxImageBytes         int64              `yaml:"max_image_bytes"`
+	MaxConcurrency        int                `yaml:"max_concurrency"`
+	Timeout               Duration           `yaml:"timeout"`
+	SystemPrompt          string             `yaml:"system_prompt"`
+	AllowPrivateEndpoints bool               `yaml:"allow_private_endpoints"`
+	AllowedPrivateHosts   []string           `yaml:"allowed_private_hosts"`
+	OpenAI                VisionOpenAIConfig `yaml:"openai"`
+}
+
+type VisionOpenAIConfig struct {
+	BaseURL      string            `yaml:"base_url"`
+	APIKey       string            `yaml:"api_key"`
+	Model        string            `yaml:"model"`
+	MaxTokens    int               `yaml:"max_tokens"`
+	Temperature  float64           `yaml:"temperature"`
+	ExtraHeaders map[string]string `yaml:"extra_headers"`
 }
 
 type MCPServerConfig struct {
@@ -470,8 +496,20 @@ func Default() *Config {
 			ConfirmTimeout: Duration(60 * time.Second),
 			ResultMaxBytes: 4096,
 			Device: MCPDeviceConfig{
-				Enabled: true,
-				Timeout: Duration(5 * time.Second),
+				Enabled:            true,
+				Timeout:            Duration(5 * time.Second),
+				AllowFirmwareTools: false,
+			},
+		},
+		Vision: VisionConfig{
+			Enabled:        false,
+			Provider:       "openai",
+			MaxImageBytes:  4 * 1024 * 1024,
+			MaxConcurrency: 4,
+			Timeout:        Duration(30 * time.Second),
+			SystemPrompt:   "You are a helpful visual assistant. Answer the question about the image concisely.",
+			OpenAI: VisionOpenAIConfig{
+				MaxTokens: 512,
 			},
 		},
 		Tools: ToolsConfig{
@@ -573,6 +611,7 @@ func ApplyEnv(c *Config) map[string]bool {
 	set(&c.ASR.OpenAIHTTP.Model, "XIAOZHI_ASR_MODEL", "asr.openai_http.model")
 	set(&c.ASR.OpenAIHTTP.Language, "XIAOZHI_ASR_LANGUAGE", "asr.openai_http.language")
 	set(&c.LLM.OpenAI.APIKey, "XIAOZHI_LLM_API_KEY", "llm.openai.api_key")
+	set(&c.Vision.OpenAI.APIKey, "XIAOZHI_VISION_API_KEY", "vision.openai.api_key")
 	set(&c.TTS.OpenAI.APIKey, "XIAOZHI_TTS_API_KEY", "tts.openai.api_key")
 	set(&c.Tools.Search.APIKey, "XIAOZHI_TOOLS_SEARCH_API_KEY", "tools.search.api_key")
 	set(&c.Tools.Search.FolderID, "XIAOZHI_TOOLS_SEARCH_FOLDER_ID", "tools.search.folder_id")
@@ -586,6 +625,23 @@ var stationIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 func validateHTTPURL(raw string) error {
 	_, err := netguard.ParseURL(raw)
 	return err
+}
+
+func hasSpaceOrControl(raw string) bool {
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateStrictHTTPURL validates an HTTP(S) URL and rejects ASCII whitespace/control characters.
+func ValidateStrictHTTPURL(raw string) error {
+	if hasSpaceOrControl(raw) {
+		return fmt.Errorf("URL must not contain whitespace or control characters")
+	}
+	return validateHTTPURL(raw)
 }
 
 // Validate checks configuration invariants.
@@ -746,6 +802,92 @@ func (c *Config) Validate() error {
 	}
 	if c.MCP.Device.Timeout.D() <= 0 {
 		return fmt.Errorf("mcp.device.timeout must be > 0")
+	}
+	c.Vision.Provider = strings.ToLower(strings.TrimSpace(c.Vision.Provider))
+	if c.Vision.Provider == "" {
+		c.Vision.Provider = "openai"
+	}
+	if c.Vision.Provider != "openai" && c.Vision.Provider != "external" {
+		return fmt.Errorf("vision.provider must be \"openai\" or \"external\", got %q", c.Vision.Provider)
+	}
+	if pu := strings.TrimSpace(c.Vision.PublicURL); pu != "" {
+		if err := ValidateStrictHTTPURL(pu); err != nil {
+			return fmt.Errorf("vision.public_url: %w", err)
+		}
+		c.Vision.PublicURL = pu
+	}
+	if strings.ContainsAny(c.Vision.ExternalToken, "\r\n") {
+		return fmt.Errorf("vision.external_token must not contain newlines")
+	}
+	if c.Vision.Enabled {
+		if c.Vision.MaxImageBytes < 64*1024 || c.Vision.MaxImageBytes > 16*1024*1024 {
+			return fmt.Errorf("vision.max_image_bytes must be in [65536, 16777216], got %d", c.Vision.MaxImageBytes)
+		}
+		if c.Vision.MaxConcurrency < 1 {
+			return fmt.Errorf("vision.max_concurrency must be >= 1")
+		}
+		if c.Vision.Timeout.D() <= 0 {
+			return fmt.Errorf("vision.timeout must be > 0")
+		}
+		if c.Vision.Provider == "external" {
+			extURL := strings.TrimSpace(c.Vision.ExternalURL)
+			if extURL == "" {
+				return fmt.Errorf("vision.external_url is required when vision.provider is \"external\"")
+			}
+			if err := ValidateStrictHTTPURL(extURL); err != nil {
+				return fmt.Errorf("vision.external_url: %w", err)
+			}
+			c.Vision.ExternalURL = extURL
+		}
+	}
+	if c.Vision.Provider == "openai" {
+		if strings.TrimSpace(c.Vision.OpenAI.BaseURL) == "" {
+			c.Vision.OpenAI.BaseURL = c.LLM.OpenAI.BaseURL
+		}
+		if strings.TrimSpace(c.Vision.OpenAI.APIKey) == "" {
+			c.Vision.OpenAI.APIKey = c.LLM.OpenAI.APIKey
+		}
+		if strings.TrimSpace(c.Vision.OpenAI.Model) == "" {
+			c.Vision.OpenAI.Model = c.LLM.OpenAI.Model
+		}
+		if c.Vision.OpenAI.MaxTokens <= 0 {
+			c.Vision.OpenAI.MaxTokens = 512
+		}
+		if c.Vision.Enabled {
+			bu := strings.TrimSpace(c.Vision.OpenAI.BaseURL)
+			model := strings.TrimSpace(c.Vision.OpenAI.Model)
+			if bu == "" || model == "" {
+				return fmt.Errorf("vision.openai.base_url and model are required")
+			}
+			if err := ValidateStrictHTTPURL(bu); err != nil {
+				return fmt.Errorf("vision.openai.base_url: %w", err)
+			}
+			c.Vision.OpenAI.BaseURL = bu
+			c.Vision.OpenAI.Model = model
+		} else if bu := strings.TrimSpace(c.Vision.OpenAI.BaseURL); bu != "" {
+			if err := ValidateStrictHTTPURL(bu); err != nil {
+				return fmt.Errorf("vision.openai.base_url: %w", err)
+			}
+			c.Vision.OpenAI.BaseURL = bu
+		}
+		if len(c.Vision.OpenAI.ExtraHeaders) > 0 {
+			canon := make(map[string]string, len(c.Vision.OpenAI.ExtraHeaders))
+			for k, v := range c.Vision.OpenAI.ExtraHeaders {
+				tk := strings.TrimSpace(k)
+				if tk == "" {
+					return fmt.Errorf("vision.openai.extra_headers: header name must not be empty")
+				}
+				if strings.ContainsAny(v, "\r\n") {
+					return fmt.Errorf("vision.openai.extra_headers[%s]: value must not contain newlines", tk)
+				}
+				ck := http.CanonicalHeaderKey(tk)
+				if _, dup := canon[ck]; dup {
+					return fmt.Errorf("vision.openai.extra_headers: duplicate header name %q (case-insensitive)", ck)
+				}
+				canon[ck] = v
+			}
+			c.Vision.OpenAI.ExtraHeaders = canon
+		}
 	}
 	seenServers := make(map[string]struct{}, len(c.MCP.Servers))
 	for i := range c.MCP.Servers {
@@ -955,7 +1097,7 @@ func maskMap(m map[string]any) {
 		lk := strings.ToLower(k)
 		isSecret := strings.Contains(lk, "secret") || strings.Contains(lk, "token") ||
 			strings.Contains(lk, "api_key") || strings.Contains(lk, "signature_key") || strings.Contains(lk, "password")
-		maskAllValues := lk == "env" || lk == "headers"
+		maskAllValues := lk == "env" || lk == "headers" || lk == "extra_headers"
 		switch tv := v.(type) {
 		case map[string]any:
 			if maskAllValues {

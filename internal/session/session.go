@@ -29,6 +29,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/tools"
 	"github.com/merlex/xiaozhi-esp32-server/internal/tts"
 	"github.com/merlex/xiaozhi-esp32-server/internal/vad"
+	"github.com/merlex/xiaozhi-esp32-server/internal/vision"
 )
 
 // Output is the transport-specific outbound channel of a session.
@@ -60,9 +61,12 @@ type Options struct {
 	DeviceID       string
 	ClientAddr     string
 	ConfigRevision string
+	RequestHost    string
 	Cfg            *config.Config
 	Output         Output
 	Hello          TransportHello
+	DeviceMCP      *mcp.DeviceClient
+	Vision         *vision.Service
 	ASR            asr.Recognizer
 	LLM            llm.Chatter
 	TTS            tts.Synthesizer
@@ -151,10 +155,11 @@ type Session struct {
 	phaseTurnID uint64
 	turnPhase   turnPhase
 
-	media     *media.Controller
-	deviceMCP *mcp.DeviceClient
-	toolsMu   sync.RWMutex
-	tools     *tools.Registry
+	media         *media.Controller
+	deviceMCP     *mcp.DeviceClient
+	ownsDeviceMCP bool
+	toolsMu       sync.RWMutex
+	tools         *tools.Registry
 
 	// event-loop-owned state
 	nextTurnID        uint64
@@ -227,6 +232,7 @@ func New(opts Options) *Session {
 		lastActivity: time.Now(),
 		media:        mc,
 		tools:        opts.Tools,
+		deviceMCP:    opts.DeviceMCP,
 	}
 	if s.logger == nil {
 		s.logger = slog.Default()
@@ -328,7 +334,11 @@ func (s *Session) cleanup() {
 	pending := s.confirmPending
 	s.confirmPending = nil
 	if s.deviceMCP != nil {
-		s.deviceMCP.Close()
+		if s.ownsDeviceMCP {
+			s.deviceMCP.Close()
+		} else {
+			s.deviceMCP.ClearSessionID(s.opts.SessionID)
+		}
 	}
 	if s.media != nil {
 		s.media.Close()
@@ -726,6 +736,10 @@ func (s *Session) handleHello(data []byte) {
 			mcpFlag := feats.MCP
 			patch.MCP = &mcpFlag
 		}
+		if feats.HasMCP20260728 {
+			modernFlag := feats.MCP20260728
+			patch.MCP20260728 = &modernFlag
+		}
 		if feats.HasUDPProbe {
 			probeFlag := feats.UDPProbe
 			patch.UDPProbe = &probeFlag
@@ -747,25 +761,87 @@ func (s *Session) handleHello(data []byte) {
 		}
 		s.opts.Devices.ObserveHelloPatch(s.opts.DeviceID, patch)
 	}
-	if feats.MCP && s.cfg.MCP.Enabled && s.cfg.MCP.Device.Enabled {
-		dc := mcp.NewDeviceClient(s.opts.SessionID, func(m protocol.MCPMessage) error {
+	dc := s.deviceMCP
+	if dc == nil && feats.MCP && s.cfg.MCP.Device.Enabled {
+		modernAllowed := !(feats.HasMCP20260728 && !feats.MCP20260728)
+		dc = mcp.NewDeviceClient(s.opts.SessionID, func(m protocol.MCPMessage) error {
 			return s.sendJSON(m)
-		}, s.cfg.MCP.Device.Timeout.D(), s.logger)
+		}, s.cfg.MCP.Device.Timeout.D(), s.logger,
+			mcp.WithVisionProvider(s.visionProvider()),
+			mcp.WithModernAllowed(modernAllowed),
+			mcp.WithCameraTimeout(s.cameraToolTimeout()),
+			mcp.WithRequestHost(s.opts.RequestHost),
+		)
 		s.deviceMCP = dc
-		baseReg := s.activeToolsRegistry()
-		if baseReg != nil {
-			s.SetToolsRegistry(baseReg.WithExtra(dc))
-		} else {
-			s.SetToolsRegistry(tools.NewRegistry(s.cfg.MCP, s.logger, s.opts.Metrics, dc))
+		s.ownsDeviceMCP = true
+	}
+	if dc != nil && feats.MCP && s.cfg.MCP.Device.Enabled {
+		dc.SetSessionID(s.opts.SessionID)
+		if s.opts.Registry != nil {
+			s.opts.Registry.SetMCPClient(s.opts.SessionID, dc)
+		}
+		if s.cfg.MCP.Enabled {
+			baseReg := s.activeToolsRegistry()
+			if baseReg != nil {
+				s.SetToolsRegistry(baseReg.WithExtra(dc))
+			} else {
+				s.SetToolsRegistry(tools.NewRegistry(s.cfg.MCP, s.logger, s.opts.Metrics, dc))
+			}
 		}
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			if err := dc.Warmup(s.connCtx); err != nil && s.connCtx.Err() == nil {
-				s.logger.Warn("device mcp warmup failed", "session_id", s.opts.SessionID, "err", err)
+			if err := dc.Warmup(s.connCtx); err != nil {
+				if s.connCtx.Err() == nil {
+					s.logger.Warn("device mcp warmup failed", "session_id", s.opts.SessionID, "err", err)
+				}
+				return
+			}
+			if s.connCtx.Err() != nil {
+				return
+			}
+			if err := dc.RefreshLegacyVisionIfNeeded(s.connCtx); err != nil && s.connCtx.Err() == nil {
+				s.logger.Warn("device mcp legacy vision refresh failed", "session_id", s.opts.SessionID, "err", err)
+			}
+			if s.connCtx.Err() != nil {
+				return
+			}
+			version, visionCapable := dc.ProtocolInfo()
+			if version != "" && s.opts.Devices != nil {
+				s.opts.Devices.ObserveMCPInfo(s.opts.DeviceID, version, visionCapable)
 			}
 		}()
 	}
+}
+
+func (s *Session) deviceTransport() string {
+	if s.opts.Hello.Transport == "udp" {
+		return "mqtt"
+	}
+	return "websocket"
+}
+
+func (s *Session) visionProvider() mcp.VisionProvider {
+	if s.opts.Vision == nil {
+		return nil
+	}
+	return func(ttl time.Duration) (string, string, time.Time, error) {
+		return s.opts.Vision.Credentials(s.opts.DeviceID, s.opts.RequestHost, s.deviceTransport(), ttl)
+	}
+}
+
+func (s *Session) cameraToolTimeout() time.Duration {
+	timeout := s.cfg.MCP.ToolTimeout.D()
+	if v := s.cfg.MCP.Device.Timeout.D(); v > timeout {
+		timeout = v
+	}
+	if v := s.cfg.Vision.Timeout.D() + 10*time.Second; v > timeout {
+		timeout = v
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	return timeout
 }
 
 func (s *Session) handleListen(m *protocol.ListenMessage) {
@@ -1835,7 +1911,7 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint
 	}
 	segStart := time.Now()
 	llmCtx, llmCancel := context.WithTimeout(ctx, llmBudget)
-	defer llmCancel()
+	defer func() { llmCancel() }()
 
 	remainingBudget := func() time.Duration {
 		rem := llmBudget - time.Since(segStart)
@@ -1844,10 +1920,43 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint
 		}
 		return rem
 	}
+	// Long device tool calls (e.g. camera upload + VLM) use their own deadline
+	// derived from the turn context and must not consume the LLM budget.
+	extendBudget := func(elapsed time.Duration) {
+		if elapsed <= 0 {
+			return
+		}
+		llmCancel()
+		segStart = segStart.Add(elapsed)
+		rem := remainingBudget()
+		if rem <= 0 {
+			rem = time.Millisecond
+		}
+		llmCtx, llmCancel = context.WithTimeout(ctx, rem)
+	}
 
 	llmToolDefs := tools.ToLLMDefs(toolDefs)
 
 	executeToolCalls := func(catalog *tools.Catalog, calls []llm.ToolCall, startIdx int, skipFirstConfirm bool, approved *pendingConfirm, assistantText string, curRound int) (paused bool, aborted bool) {
+		callTool := func(cat *tools.Catalog, def tools.ToolDef, call tools.CallContext, name string, args json.RawMessage) (tools.Result, error) {
+			if def.TimeoutOverride <= 0 {
+				return cat.Call(llmCtx, call, name, args)
+			}
+			timeout := def.TimeoutOverride
+			if base := s.cfg.MCP.ToolTimeout.D(); base > timeout {
+				timeout = base
+			}
+			if timeout <= 0 {
+				timeout = 10 * time.Second
+			}
+			callCtx, cancel := context.WithTimeout(ctx, timeout)
+			start := time.Now()
+			res, err := cat.Call(callCtx, call, name, args)
+			elapsed := time.Since(start)
+			cancel()
+			extendBudget(elapsed)
+			return res, err
+		}
 		s.setTurnPhase(turnID, phaseTool)
 		for i := startIdx; i < len(calls); i++ {
 			if ctx.Err() != nil {
@@ -1883,7 +1992,7 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint
 					MediaToken:      tok,
 					ConfirmApproved: true,
 				}
-				res, err := approved.catalog.Call(llmCtx, call, approved.toolName, approved.args)
+				res, err := callTool(approved.catalog, approved.approvedDef, call, approved.toolName, approved.args)
 				if ctx.Err() != nil {
 					return false, true
 				}
@@ -1961,7 +2070,7 @@ func (s *Session) runTurn(ctx context.Context, turnID uint64, logicalTurnID uint
 				MediaToken: tok,
 			}
 			args := json.RawMessage(tc.Function.Arguments)
-			res, err := catalog.Call(llmCtx, call, tc.Function.Name, args)
+			res, err := callTool(catalog, def, call, tc.Function.Name, args)
 			if ctx.Err() != nil {
 				return false, true
 			}

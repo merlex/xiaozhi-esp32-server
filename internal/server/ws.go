@@ -20,6 +20,7 @@ import (
 	"github.com/merlex/xiaozhi-esp32-server/internal/protocol"
 	xruntime "github.com/merlex/xiaozhi-esp32-server/internal/runtime"
 	"github.com/merlex/xiaozhi-esp32-server/internal/session"
+	"github.com/merlex/xiaozhi-esp32-server/internal/vision"
 )
 
 // WS serves the /xiaozhi/v1/ WebSocket endpoint.
@@ -168,13 +169,19 @@ func (w *WS) handleWS(rw http.ResponseWriter, r *http.Request) {
 	out := &wsOutput{conn: conn}
 	out.wsVersion.Store(uint32(protocolVersion))
 	sid := randomID()
+	requestHost := ""
+	if h, ok := vision.ValidRequestHost(r.Host); ok {
+		requestHost = h
+	}
 	opts := session.Options{
 		SessionID:      sid,
 		DeviceID:       deviceID,
 		ClientAddr:     r.RemoteAddr,
 		ConfigRevision: deps.Revision,
+		RequestHost:    requestHost,
 		Cfg:            cfg,
 		Output:         out,
+		Vision:         deps.Vision,
 		Hello: session.TransportHello{
 			Transport:         "websocket",
 			WSProtocolVersion: protocolVersion,

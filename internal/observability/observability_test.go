@@ -39,6 +39,8 @@ func TestEventsStatsRoundingAndRestartRecovery(t *testing.T) {
 	c.RecordTurnOutcome("dev-1", "s1", 2, "aborted", 200*time.Millisecond, "abort")
 	c.RecordTurnOutcome("dev-1", "s1", 3, "timeout", 60*time.Second, "llm_budget_exceeded")
 	c.RecordToolCall("dev-1", "s1", 1, "builtin__weather", 120*time.Millisecond, false)
+	c.RecordVisionExplain("dev-1", "ok", "", 1234, 200*time.Millisecond)
+	c.RecordVisionExplain("dev-1", "error", "upstream_error", 1234, 300*time.Millisecond)
 	c.RecordRadio("dev-1", "s1", 1, "radio_start", 0, false, "")
 	c.RecordRadio("dev-1", "s1", 1, "radio_stop", 15*time.Second, false, "")
 	c.RecordLatency("dev-1", "first_audio", 350*time.Millisecond)

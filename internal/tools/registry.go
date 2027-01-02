@@ -266,6 +266,9 @@ func (c *Catalog) Call(ctx context.Context, call CallContext, name string, args 
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
+	if rt.def.TimeoutOverride > timeout {
+		timeout = rt.def.TimeoutOverride
+	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
