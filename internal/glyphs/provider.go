@@ -294,7 +294,7 @@ func readShardSafe(rootDir, relPath string) (*CbinFont, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open manifest root: %w", err)
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	f, err := root.Open(rel)
 	if err != nil {
 		return nil, fmt.Errorf("open shard: %w", err)
