@@ -191,8 +191,6 @@ type e2eToolsState struct {
 	snapshotOK     bool
 	previewCLOK    bool
 	previewBytes   int
-	previewOnce    sync.Once
-	previewErr     string
 }
 
 func (s *e2eToolsState) toolList(withUser bool) []map[string]any {

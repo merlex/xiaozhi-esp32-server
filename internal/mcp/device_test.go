@@ -74,40 +74,6 @@ func newMockDC(t *testing.T, timeout time.Duration, handler func(req mockRequest
 	return dc, &requests
 }
 
-func requestMethods(reqs []mockRequest) []string {
-	out := make([]string, len(reqs))
-	for i := range reqs {
-		out[i] = reqs[i].Method
-	}
-	return out
-}
-
-func legacyMock(replyResult func(req mockRequest) rpcReply, extra func(mockRequest) *rpcReply) func(req mockRequest) rpcReply {
-	return func(req mockRequest) rpcReply {
-		switch req.Method {
-		case "server/discover":
-			return rpcReply{rpcErr: &RPCError{Code: -32601, Message: "Method not implemented"}}
-		case "initialize":
-			return rpcReply{result: map[string]any{"protocolVersion": ProtocolVersion}}
-		case "tools/list":
-			if extra != nil {
-				if r := extra(req); r != nil {
-					return *r
-				}
-			}
-			return replyResult(req)
-		case "tools/call":
-			if extra != nil {
-				if r := extra(req); r != nil {
-					return *r
-				}
-			}
-			return replyResult(req)
-		}
-		return rpcReply{result: map[string]any{}}
-	}
-}
-
 func TestDeviceClientLegacyWarmupListCallTimeoutAndClose(t *testing.T) {
 	ignore := goleak.IgnoreCurrent()
 	t.Cleanup(func() { goleak.VerifyNone(t, ignore) })
